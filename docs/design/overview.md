@@ -146,10 +146,14 @@ the B-tree.
 ### On-disk layout
 
 ```
-data/blobs/ab/cd/<uuid>   two directory levels avoid millions of files per directory
-data/tmp/                 in-flight writes; cleaned on startup
+data/blobs/ab/cd/<blob-id>   two sharding levels keep each directory small
+data/tmp/<blob-id>.part      in-flight writes, swept on startup
 data/meta.redb
 ```
+
+Writing a blob is: stream into `tmp/`, `fsync` the file, rename it into `blobs/`,
+`fsync` the directory that now holds it. Only then is the metadata written, so a
+crash can leave an orphan blob but never an object pointing at missing bytes.
 
 ## 9. Known risks
 

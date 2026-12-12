@@ -18,6 +18,7 @@ crc32c = "0.6"
 futures-util = "0.3"
 md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = [
     "rt-multi-thread",
@@ -30,6 +31,8 @@ tokio = { version = "1", features = [
     "signal",
 ] }
 uuid = { version = "1", features = ["v4"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tracing = "0.1"
 
 [profile.dev]
 # Shrinks build artifacts and link time. Full debug info is rarely worth the disk
