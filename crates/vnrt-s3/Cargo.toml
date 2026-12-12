@@ -1,0 +1,7 @@
+[package]
+name = "vnrt-s3"
+description = "S3 protocol: request parsing, XML, error codes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true

@@ -1,0 +1,7 @@
+[package]
+name = "vnrt-auth"
+description = "SigV4 signature verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true

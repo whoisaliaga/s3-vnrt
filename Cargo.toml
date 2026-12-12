@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+# Internal crates are referenced by relative path where they are used, so an
+# unused crate cannot sit silently in the graph.
+
+[workspace.dependencies]
+async-trait = "0.1"
+bytes = "1"
+crc32c = "0.6"
+futures-util = "0.3"
+md-5 = "0.10"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "fs",
+    "io-util",
+    "sync",
+    "time",
+    "net",
+    "signal",
+] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev]
+# Shrinks build artifacts and link time. Full debug info is rarely worth the disk
+# and the seconds on a shared machine.
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

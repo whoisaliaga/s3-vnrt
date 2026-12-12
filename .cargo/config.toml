@@ -1,0 +1,18 @@
+# Shared-machine resource policy.
+#
+# This machine also runs other work, so a build must never take it over. Slower
+# builds are fine; a machine that is unusable for everyone else is not.
+#
+# Rules of thumb:
+#   - `cargo check` while iterating, `cargo build` only when a binary is needed.
+#   - Never add `-j` above the configured jobs.
+#   - Long builds and test runs go to the background, so the session keeps working.
+
+[build]
+# 3 of 16 cores: enough to stay productive, small enough to leave the machine
+# responsive. Lower it to 1 or 2 when other heavy work is running.
+jobs = 3
+
+[env]
+# Test threads are independent of build jobs; keep both polite.
+RUST_TEST_THREADS = "2"

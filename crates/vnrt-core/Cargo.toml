@@ -1,0 +1,20 @@
+[package]
+name = "vnrt-core"
+description = "Domain types, rules, and storage ports for s3-vnrt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+crc32c.workspace = true
+futures-util.workspace = true
+md-5.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
