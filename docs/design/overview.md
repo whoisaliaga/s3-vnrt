@@ -1,0 +1,163 @@
+# Design overview
+
+Status: draft for phase 1. Owner: project author.
+
+## 1. Problem
+
+The client runs a basic OpenStack private cloud with no usable object storage.
+Applications store files on VM disks or inside the database, which is fragile, hard
+to share, and does not scale.
+
+We will provide an S3-compatible service that is simple to operate, multi-tenant, and
+adds features S3 does not offer well. A second goal is learning how to build storage
+systems properly.
+
+## 2. Scope
+
+### Phase 1 goals
+
+- Buckets: create, delete, list, `HEAD`.
+- Objects: `PUT`, `GET` (including ranges), `HEAD`, `DELETE`, `CopyObject`,
+  `ListObjectsV2` with prefix, delimiter, and pagination.
+- Complete multipart upload.
+- SigV4 authentication, including presigned URLs and signed streaming uploads.
+- Single node with durable writes.
+
+### Non-goals
+
+- No full AWS IAM policy language. A simpler policy model arrives in phase 4.
+- No ACLs (AWS itself discourages them).
+- No S3 Select, Object Lock, cross-region replication, or billing.
+- No 100% API coverage. The target is the subset used in practice by the AWS SDKs,
+  the AWS CLI, and rclone.
+
+## 3. Non-functional requirements
+
+| Requirement | Concrete definition | Design consequence |
+|---|---|---|
+| Durability | A `200 OK` response means the data survives a power loss | `fsync` before responding, atomic writes |
+| Consistency | A read after a write returns the latest write | Transactional metadata |
+| Bounded memory | Uploading 5 GB does not use 5 GB of RAM | End-to-end streaming, never buffer whole bodies |
+| Compatibility | Works with `aws s3`, the official SDK, and rclone | Tests run against real clients |
+| Security | No request without a valid signature reaches data | Authentication is a mandatory layer |
+| Observability | Operators know what happens without logging into the VM | Structured logs and metrics from day one |
+
+## 4. Constraints
+
+- Language: Rust.
+- Deployment: OpenStack VMs, most likely on Cinder volumes.
+- Team: one developer who is learning; simplicity wins over elegance.
+- The client has PostgreSQL on a VM, but the service will not depend on it: storage
+  must not need another VM to work (see ADR-0002).
+
+### Storage backing options
+
+| Option | Durability provided by | Trade-off |
+|---|---|---|
+| A. Single node on a Ceph-backed Cinder volume | Ceph (3 replicas) | Simple and safe; higher write latency |
+| B. Several VMs on local hypervisor disks | s3-vnrt replication or erasure coding | Fastest; we own durability; needs anti-affinity |
+| C. Hybrid: metadata and cold data on Ceph, hot data on local disks | Both | Best balance; enables storage classes and tiering |
+
+Start with A. The storage traits (ADR-0001) let the project grow to C without
+rewriting the core. Never stack redundancy: replicating 3x on top of Ceph's 3x
+stores 9 copies.
+
+## 5. Stack
+
+| Need | Choice | Reason |
+|---|---|---|
+| Async runtime | tokio | Standard; many concurrent connections with few threads |
+| HTTP | hyper, no framework | S3 routing is unusual and streaming must stay visible (ADR-0004) |
+| XML | quick-xml + serde | The S3 API speaks XML |
+| Metadata | redb | Embedded, pure Rust, ACID, ordered B-tree for prefix listing (ADR-0002) |
+| Crypto | hmac, sha2, md-5 | SigV4 and ETags |
+| Checksums | crc32c, crc64nvme | Current SDKs send them by default |
+| Observability | tracing + metrics (Prometheus exporter) | Per-request context and metrics |
+| Config / CLI | clap + toml + serde | Simple |
+| Errors | thiserror in libraries, anyhow in the binary | Typed errors where they matter |
+| Tests | aws-sdk-s3 as client, proptest, ceph s3-tests | Test against real clients, not our own interpretation |
+
+Crate versions are pinned when the workspace is created.
+
+## 6. Architecture
+
+The service follows a hexagonal (ports and adapters) architecture (ADR-0001).
+
+The domain crate `vnrt-core` knows nothing about HTTP, XML, redb, or the filesystem.
+It declares what it needs through traits (`MetadataStore`, `BlobStore`). Adapter crates
+implement those traits. Dependencies always point inward: adapters depend on the core,
+never the opposite.
+
+Benefits:
+
+- The core is testable in memory, without a server or a disk.
+- Storage backends can change (`LocalFs`, then `Replicated`, then `Tiered`) without
+  touching domain logic.
+- The compiler enforces boundaries because each layer is its own crate.
+
+### Write path (`PUT`)
+
+1. `vnrt-http` receives the request; `vnrt-auth` verifies the signature.
+2. `vnrt-s3` translates it into `PutObject { bucket, key, metadata, body: stream }`.
+3. `vnrt-core` validates bucket existence, permissions, and the key name.
+4. `BlobStore` streams the body into a temporary file while computing MD5 and the
+   checksum, then calls `fsync`, renames the file to its final path, and calls
+   `fsync` on the parent directory.
+5. `MetadataStore` points `bucket/key` at the new blob in one transaction.
+6. Only then does the service respond `200 OK`.
+
+Data is written before metadata (ADR-0003). A crash between steps 4 and 5 leaves an
+orphan blob, which garbage collection removes. The reverse order would leave metadata
+pointing at a missing file, which is corruption. Garbage is always preferred over
+corruption.
+
+## 7. Modules
+
+Cargo workspace:
+
+| Crate | Responsibility | Depends on |
+|---|---|---|
+| `vnrt-core` | Domain types (Bucket, Object, Upload), use cases, storage traits | nothing in the project |
+| `vnrt-meta` | `MetadataStore` on redb | core |
+| `vnrt-blob` | `BlobStore` on the filesystem | core |
+| `vnrt-s3` | Request parsing, XML, S3 error codes | core |
+| `vnrt-auth` | SigV4, presigned URLs, chunked streaming signatures | core |
+| `vnrt-http` | hyper server, routing, metrics middleware | s3, auth, core |
+| `vnrt-server` | Binary: configuration and dependency wiring | all |
+
+Seven crates is the ceiling for phase 1. Later phases add `vnrt-tenant`, `vnrt-admin`,
+`vnrt-cluster`, and `vnrt-events` only when needed.
+
+## 8. Data model
+
+### Metadata tables (redb)
+
+```
+buckets:       name -> { created_at, owner, versioning, ... }
+objects:       (bucket, key) -> { version_id, size, etag, content_type,
+                                  user_metadata, checksum, blob_id, modified_at }
+uploads:       upload_id -> { bucket, key, initiated_at, metadata }
+upload_parts:  (upload_id, part_number) -> { size, etag, blob_id }
+```
+
+The ordered `(bucket, key)` key makes `ListObjectsV2` with a prefix a range scan on
+the B-tree.
+
+### On-disk layout
+
+```
+data/blobs/ab/cd/<uuid>   two directory levels avoid millions of files per directory
+data/tmp/                 in-flight writes; cleaned on startup
+data/meta.redb
+```
+
+## 9. Known risks
+
+- **Streaming SigV4.** SDKs send `aws-chunked` bodies with a signature per chunk and,
+  by default today, checksum trailers at the end of the body. Without support for
+  them, the official SDK fails even when `curl` works.
+- **ETag semantics.** A simple `PUT` uses the MD5 of the object. Multipart uses
+  `md5(concatenated part MD5s)-N`. Clients verify it.
+- **Real durability.** `fsync` the file and also the parent directory after `rename`.
+- **Scope creep.** Many features are planned. Phases are strict: a phase starts only
+  after the previous one meets its done criteria.
