@@ -20,3 +20,12 @@ A phase starts only after the previous one meets its done criterion.
 
 The client can start using the service after phase 3, on a Ceph-backed volume, with
 non-critical data first (secondary backups, regenerable files).
+
+## Status
+
+| Phase | State | Evidence |
+|---|---|---|
+| 1a | Done | Six operations answer real `curl` traffic; a `kill -9` during a 20 MB upload left no committed blob and no corrupt object, and the partial write was swept on restart |
+| 1b | Next | |
+| 1c-6 | Pending | |
+
