@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 
 # Internal crates are referenced by relative path where they are used, so an
@@ -17,6 +17,8 @@ bytes = "1"
 crc32c = "0.6"
 futures-util = "0.3"
 md-5 = "0.10"
+postcard = { version = "1", features = ["use-std"] }
+redb = "2.4"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
