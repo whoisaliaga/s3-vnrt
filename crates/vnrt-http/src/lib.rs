@@ -6,9 +6,14 @@
 //! [`listing`], and bodies stream through the adapters in [`body`] without ever
 //! being collected in memory.
 //!
-//! Requests are not authenticated yet; SigV4 arrives in phase 1c. [`Limits`] bound
-//! object size, concurrent connections, and the time to send a request head.
+//! Every request passes the authentication layer in [`auth`] first: with
+//! [`Authentication::SigV4`], a request without a valid signature is refused
+//! before routing, before any handler, and before its body is read. [`App::new`]
+//! starts with [`Authentication::Anonymous`]; the server binary only keeps it
+//! behind `--allow-anonymous` (ADR-0006). [`Limits`] bound object size,
+//! concurrent connections, and the time to send a request head.
 
+mod auth;
 pub mod body;
 mod handlers;
 mod listing;
@@ -28,6 +33,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use vnrt_core::{BlobStore, MetadataStore};
 
+pub use auth::Authentication;
 pub use body::ResponseBody;
 
 /// Pause after a failed `accept`, so a resource shortage such as running out of
@@ -75,17 +81,30 @@ pub struct App {
     meta: Arc<dyn MetadataStore>,
     blobs: Arc<dyn BlobStore>,
     limits: Limits,
+    authentication: Authentication,
 }
 
 impl App {
     /// Builds the application over a metadata store and a blob store, with the
-    /// default [`Limits`].
+    /// default [`Limits`] and [`Authentication::Anonymous`].
     pub fn new(meta: Arc<dyn MetadataStore>, blobs: Arc<dyn BlobStore>) -> Self {
         Self {
             meta,
             blobs,
             limits: Limits::default(),
+            authentication: Authentication::Anonymous,
         }
+    }
+
+    /// Replaces the authentication mode.
+    pub fn with_authentication(mut self, authentication: Authentication) -> Self {
+        self.authentication = authentication;
+        self
+    }
+
+    /// The authentication mode in force.
+    pub fn authentication(&self) -> &Authentication {
+        &self.authentication
     }
 
     /// Replaces the resource limits.

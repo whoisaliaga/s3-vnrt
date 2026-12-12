@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+vnrt-auth = { path = "../vnrt-auth" }
 vnrt-core = { path = "../vnrt-core" }
 vnrt-s3 = { path = "../vnrt-s3" }
 bytes.workspace = true

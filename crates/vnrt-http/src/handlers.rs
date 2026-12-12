@@ -19,6 +19,7 @@ use vnrt_s3::list::{list_buckets_xml, list_objects_v2_xml};
 use vnrt_s3::{ListObjectsV2Page, ListObjectsV2Request, S3Error, parse_range};
 
 use crate::App;
+use crate::auth::{self, SignedPayload};
 use crate::body::{self, ResponseBody};
 use crate::listing;
 use crate::router::{Route, route};
@@ -41,8 +42,14 @@ where
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
 
-    let result = match route(&request) {
-        Ok(route) => dispatch(app, route, request).await,
+    // Authentication comes first: a refused request never reaches the router, a
+    // handler, a store, or its own body.
+    let mut request = request;
+    let result = match auth::authenticate(&app.authentication, &mut request) {
+        Ok(()) => match route(&request) {
+            Ok(route) => dispatch(app, route, request).await,
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
     };
 
@@ -206,9 +213,10 @@ impl ExpectedDigests {
 
 /// Stores an object: blob first, metadata second, response last (ADR-0003).
 ///
-/// Every refusal after the blob write (a digest mismatch, a failed metadata
-/// write) deletes the fresh blob and leaves any existing object under the key
-/// untouched, because its metadata is never replaced.
+/// Every refusal after the blob write (a body that does not match its signed
+/// `x-amz-content-sha256`, a digest mismatch, a failed metadata write) deletes
+/// the fresh blob and leaves any existing object under the key untouched,
+/// because its metadata is never replaced.
 async fn put_object<B>(
     app: &App,
     bucket: BucketName,
@@ -239,6 +247,7 @@ where
         .transpose()?;
     let user_metadata = user_metadata(&parts.headers)?;
     let expected = ExpectedDigests::parse(&parts.headers)?;
+    let signed_payload = parts.extensions.get::<SignedPayload>().cloned();
 
     // A declared length over the limit is refused before reading the body; the
     // stream limit below catches bodies that never declared one.
@@ -259,6 +268,14 @@ where
     let stream = body::limit_size(body::request_stream(request_body), limit);
     let blob = app.blobs.put(stream).await.map_err(domain)?;
 
+    // The body was hashed while it streamed into the blob store; a body that is
+    // not the one the client signed is discarded before any metadata points at it.
+    if let Some(SignedPayload(signed)) = &signed_payload
+        && *signed != blob.digests.sha256_hex
+    {
+        discard_blob(app, &blob.id).await;
+        return Err(auth::payload_mismatch(signed, &blob.digests.sha256_hex));
+    }
     if let Err(error) = expected.verify(&blob.digests) {
         discard_blob(app, &blob.id).await;
         return Err(error);
