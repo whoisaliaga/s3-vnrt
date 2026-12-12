@@ -21,6 +21,8 @@ systems properly.
   `ListObjectsV2` with prefix, delimiter, and pagination.
 - Complete multipart upload.
 - SigV4 authentication, including presigned URLs and signed streaming uploads.
+  Header signatures and presigned URLs are in place (phase 1c, ADR-0006); signed
+  streaming uploads (`aws-chunked`) are still to come.
 - Single node with durable writes.
 
 ### Non-goals
@@ -39,7 +41,7 @@ systems properly.
 | Consistency | A read after a write returns the latest write | Transactional metadata |
 | Bounded memory | Uploading 5 GB does not use 5 GB of RAM | End-to-end streaming, never buffer whole bodies |
 | Compatibility | Works with `aws s3`, the official SDK, and rclone | Tests run against real clients |
-| Security | No request without a valid signature reaches data | Authentication is a mandatory layer |
+| Security | No request without a valid signature reaches data | Authentication is a mandatory layer: SigV4 is verified before routing and before the body is read; the server refuses to start without credentials, and anonymous access needs an explicit, logged `--allow-anonymous` (ADR-0006) |
 | Observability | Operators know what happens without logging into the VM | Structured logs and metrics from day one |
 
 ## 4. Constraints

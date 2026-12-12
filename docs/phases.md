@@ -26,6 +26,7 @@ non-critical data first (secondary backups, regenerable files).
 | Phase | State | Evidence |
 |---|---|---|
 | 1a | Done | Six operations answer real `curl` traffic; a `kill -9` during a 20 MB upload left no committed blob and no corrupt object, and the partial write was swept on restart |
-| 1b | Next | |
+| 1b | Done | `ListObjectsV2` with prefix, delimiter roll-up and cursors; walking every page at `max-keys=2` returned each of six keys exactly once, and every listing body parses as XML |
+| 1c | Partially done | Header-signed requests and presigned URLs are verified (ADR-0006); signed streaming bodies (`aws-chunked`) are still to come. curl 8.20 `--aws-sigv4` against the binary: a signed `PUT` and `GET` and a signed `ListObjectsV2` returned `200`; a tampered body returned `400 XAmzContentSHA256Mismatch` and left no object; a wrong secret, an unknown key, and an unsigned request returned `403`. The published AWS SigV4 examples pass as unit tests |
 | 1c-6 | Pending | |
 
