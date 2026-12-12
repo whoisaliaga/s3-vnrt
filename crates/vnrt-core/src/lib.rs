@@ -11,6 +11,7 @@
 //! - [`digest`] computes the content digests the S3 contract requires.
 //! - [`memory`] provides in-memory adapters for tests and local development.
 
+pub mod contract;
 pub mod digest;
 pub mod error;
 mod hex;
