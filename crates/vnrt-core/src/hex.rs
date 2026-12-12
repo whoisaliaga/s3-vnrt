@@ -18,10 +18,11 @@ pub(crate) fn decode_16(input: &str) -> Option<[u8; 16]> {
         return None;
     }
 
+    let bytes = input.as_bytes();
     let mut out = [0u8; 16];
-    for (slot, pair) in out.iter_mut().zip(input.as_bytes().chunks_exact(2)) {
-        let high = (pair[0] as char).to_digit(16)?;
-        let low = (pair[1] as char).to_digit(16)?;
+    for (index, slot) in out.iter_mut().enumerate() {
+        let high = (bytes[index * 2] as char).to_digit(16)?;
+        let low = (bytes[index * 2 + 1] as char).to_digit(16)?;
         *slot = ((high as u8) << 4) | low as u8;
     }
     Some(out)
