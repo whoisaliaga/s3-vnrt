@@ -35,6 +35,27 @@ where
     }))
 }
 
+/// Caps a byte stream at `limit` bytes.
+///
+/// Chunks pass through untouched until the running total crosses `limit`; the
+/// chunk that crosses it is replaced by [`Error::EntityTooLarge`], which aborts the
+/// blob write before the excess reaches storage. This is what bounds a chunked
+/// upload that never declared its length.
+pub fn limit_size(stream: ByteStream, limit: u64) -> ByteStream {
+    let mut received: u64 = 0;
+    Box::pin(stream.map(move |chunk| {
+        let chunk = chunk?;
+        received = received.saturating_add(chunk.len() as u64);
+        if received > limit {
+            return Err(Error::EntityTooLarge {
+                size: received,
+                limit,
+            });
+        }
+        Ok(chunk)
+    }))
+}
+
 /// A response body streaming a [`ByteStream`] of known length.
 ///
 /// The stream sits in a `Mutex` only to make the body `Sync`, which

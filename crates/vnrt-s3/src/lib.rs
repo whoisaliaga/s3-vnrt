@@ -7,7 +7,10 @@
 //! - [`error`] maps domain errors to S3 error responses ([`S3Error`]).
 //! - [`range`] parses the `Range` header ([`parse_range`]).
 //! - [`path`] percent-decodes path segments ([`decode_path_segment`]).
+//! - [`checksum`] parses and renders the `Content-MD5` and
+//!   `x-amz-checksum-crc32c` integrity headers.
 
+pub mod checksum;
 pub mod error;
 pub mod path;
 pub mod range;

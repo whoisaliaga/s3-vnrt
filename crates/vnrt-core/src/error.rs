@@ -52,4 +52,17 @@ pub enum Error {
         /// Digest recomputed while reading the blob.
         actual: String,
     },
+
+    /// A payload is larger than the configured maximum object size.
+    ///
+    /// Raised before reading the body when the declared length is already too
+    /// large, or while streaming once the received bytes cross the limit; in the
+    /// second case `size` is the number of bytes received so far.
+    #[error("entity too large: {size} bytes exceeds the limit of {limit} bytes")]
+    EntityTooLarge {
+        /// Declared or received size of the payload, in bytes.
+        size: u64,
+        /// Configured maximum object size, in bytes.
+        limit: u64,
+    },
 }

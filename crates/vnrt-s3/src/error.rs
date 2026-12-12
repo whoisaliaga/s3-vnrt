@@ -63,6 +63,14 @@ impl S3Error {
                 "InvalidRange",
                 "The requested range is not satisfiable.",
             ),
+            Error::EntityTooLarge { size, limit } => Self::new(
+                400,
+                "EntityTooLarge",
+                format!(
+                    "Your proposed upload exceeds the maximum allowed object size: \
+                     {size} bytes, the limit is {limit} bytes."
+                ),
+            ),
             Error::ChecksumMismatch { .. } | Error::Metadata(_) | Error::Blob(_) => {
                 Self::internal()
             }
@@ -77,6 +85,26 @@ impl S3Error {
     /// A request argument (header or parameter) is malformed.
     pub fn invalid_argument(message: impl Into<String>) -> Self {
         Self::new(400, "InvalidArgument", message)
+    }
+
+    /// The body does not match the digest the client sent in `header`.
+    ///
+    /// `expected` is the value the client sent and `computed` the same digest of
+    /// the bytes actually received, in the header's encoding.
+    pub fn bad_digest(header: &str, expected: &str, computed: &str) -> Self {
+        Self::new(
+            400,
+            "BadDigest",
+            format!(
+                "The {header} you specified did not match what we received: \
+                 expected {expected}, computed {computed}."
+            ),
+        )
+    }
+
+    /// A digest header such as `Content-MD5` is malformed.
+    pub fn invalid_digest(message: impl Into<String>) -> Self {
+        Self::new(400, "InvalidDigest", message)
     }
 
     /// The request URI cannot be parsed.
@@ -186,6 +214,13 @@ mod tests {
         );
         assert_eq!(mapped(Error::InvalidRange), (416, "InvalidRange"));
         assert_eq!(
+            mapped(Error::EntityTooLarge {
+                size: 2048,
+                limit: 1024
+            }),
+            (400, "EntityTooLarge")
+        );
+        assert_eq!(
             mapped(Error::ChecksumMismatch {
                 expected: "a".into(),
                 actual: "b".into()
@@ -227,5 +262,30 @@ mod tests {
         assert_eq!(S3Error::invalid_uri("x").code(), "InvalidURI");
         assert_eq!(S3Error::not_implemented().status(), 501);
         assert_eq!(S3Error::not_implemented().code(), "NotImplemented");
+        assert_eq!(S3Error::invalid_digest("x").status(), 400);
+        assert_eq!(S3Error::invalid_digest("x").code(), "InvalidDigest");
+    }
+
+    #[test]
+    fn entity_too_large_names_size_and_limit() {
+        let s3 = S3Error::from_domain(&Error::EntityTooLarge {
+            size: 2048,
+            limit: 1024,
+        });
+
+        assert!(s3.message().contains("2048"), "{}", s3.message());
+        assert!(s3.message().contains("1024"), "{}", s3.message());
+    }
+
+    #[test]
+    fn bad_digest_names_expected_and_computed() {
+        let s3 = S3Error::bad_digest("Content-MD5", "AAAA", "BBBB");
+
+        assert_eq!((s3.status(), s3.code()), (400, "BadDigest"));
+        assert_eq!(
+            s3.message(),
+            "The Content-MD5 you specified did not match what we received: \
+             expected AAAA, computed BBBB."
+        );
     }
 }

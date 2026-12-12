@@ -13,7 +13,8 @@ use http::header::{
 };
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Body;
-use vnrt_core::{BucketName, ByteRange, EntityTag, Error, ObjectKey, ObjectMeta};
+use vnrt_core::{BlobId, BucketName, ByteRange, Digests, EntityTag, Error, ObjectKey, ObjectMeta};
+use vnrt_s3::checksum::{self, CHECKSUM_CRC32C, CONTENT_MD5};
 use vnrt_s3::{S3Error, parse_range};
 
 use crate::App;
@@ -89,7 +90,68 @@ async fn delete_bucket(app: &App, bucket: BucketName) -> HandlerResult {
     Ok(no_content())
 }
 
+/// Digests a client asked the service to verify, parsed before the upload.
+struct ExpectedDigests {
+    /// Raw MD5 bytes from `Content-MD5`.
+    md5: Option<[u8; 16]>,
+    /// The `x-amz-checksum-crc32c` value as sent, and the CRC32C it encodes.
+    crc32c: Option<(String, u32)>,
+}
+
+impl ExpectedDigests {
+    /// Parses the integrity headers; a malformed value is `400 InvalidDigest`.
+    fn parse(headers: &HeaderMap) -> Result<Self, S3Error> {
+        let md5 = headers
+            .get(CONTENT_MD5)
+            .map(|value| {
+                header_digest(CONTENT_MD5, value)
+                    .and_then(|text| checksum::parse_content_md5(&text))
+            })
+            .transpose()?;
+        let crc32c = headers
+            .get(CHECKSUM_CRC32C)
+            .map(|value| {
+                let text = header_digest(CHECKSUM_CRC32C, value)?;
+                let crc32c = checksum::parse_checksum_crc32c(&text)?;
+                Ok::<_, S3Error>((text, crc32c))
+            })
+            .transpose()?;
+        Ok(Self { md5, crc32c })
+    }
+
+    /// Compares the expectations with the digests computed while streaming.
+    fn verify(&self, digests: &Digests) -> Result<(), S3Error> {
+        if let Some(expected) = &self.md5 {
+            let computed = md5_bytes(&digests.md5_hex).ok_or_else(|| {
+                tracing::error!(md5 = %digests.md5_hex, "blob store reported a malformed MD5");
+                S3Error::internal()
+            })?;
+            if *expected != computed {
+                return Err(S3Error::bad_digest(
+                    "Content-MD5",
+                    &checksum::encode_md5(expected),
+                    &checksum::encode_md5(&computed),
+                ));
+            }
+        }
+        if let Some((sent, expected)) = &self.crc32c
+            && *expected != digests.crc32c
+        {
+            return Err(S3Error::bad_digest(
+                CHECKSUM_CRC32C,
+                sent,
+                &checksum::encode_crc32c(digests.crc32c),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Stores an object: blob first, metadata second, response last (ADR-0003).
+///
+/// Every refusal after the blob write (a digest mismatch, a failed metadata
+/// write) deletes the fresh blob and leaves any existing object under the key
+/// untouched, because its metadata is never replaced.
 async fn put_object<B>(
     app: &App,
     bucket: BucketName,
@@ -119,12 +181,31 @@ where
         .map(|value| header_text(CONTENT_TYPE.as_str(), value))
         .transpose()?;
     let user_metadata = user_metadata(&parts.headers)?;
+    let expected = ExpectedDigests::parse(&parts.headers)?;
 
-    let blob = app
-        .blobs
-        .put(body::request_stream(request_body))
-        .await
-        .map_err(domain)?;
+    // A declared length over the limit is refused before reading the body; the
+    // stream limit below catches bodies that never declared one.
+    let limit = app.limits.max_object_size;
+    if let Some(declared) = parts
+        .headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.parse::<u64>().ok())
+        && declared > limit
+    {
+        return Err(domain(Error::EntityTooLarge {
+            size: declared,
+            limit,
+        }));
+    }
+
+    let stream = body::limit_size(body::request_stream(request_body), limit);
+    let blob = app.blobs.put(stream).await.map_err(domain)?;
+
+    if let Err(error) = expected.verify(&blob.digests) {
+        discard_blob(app, &blob.id).await;
+        return Err(error);
+    }
 
     let meta = ObjectMeta {
         bucket,
@@ -133,25 +214,43 @@ where
         etag: EntityTag::from_md5_hex(blob.digests.md5_hex.clone()),
         content_type,
         user_metadata,
-        checksum_crc32c: None,
+        checksum_crc32c: expected.crc32c.map(|(sent, _)| sent),
         blob: blob.id,
         modified_at: SystemTime::now(),
     };
 
     if let Err(error) = app.meta.put_object(&meta).await {
-        // Nothing points at the new blob: remove it rather than leak it. If that
-        // fails too, the orphan is left for garbage collection.
-        if let Err(cleanup) = app.blobs.delete(&blob.id).await {
-            tracing::warn!(blob = %blob.id, error = %cleanup, "could not remove orphan blob");
-        }
+        discard_blob(app, &blob.id).await;
         return Err(domain(error));
     }
 
-    Ok(Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(ETAG, header_value(&meta.etag.to_string())?)
-        .body(body::empty())
-        .expect("valid response"))
+        .header(ETAG, header_value(&meta.etag.to_string())?);
+    if let Some(crc32c) = &meta.checksum_crc32c {
+        builder = builder.header(CHECKSUM_CRC32C, header_value(crc32c)?);
+    }
+    Ok(builder.body(body::empty()).expect("valid response"))
+}
+
+/// Removes a blob nothing points at, rather than leak it. If that fails too, the
+/// orphan is left for garbage collection.
+async fn discard_blob(app: &App, id: &BlobId) {
+    if let Err(error) = app.blobs.delete(id).await {
+        tracing::warn!(blob = %id, %error, "could not remove orphan blob");
+    }
+}
+
+/// Decodes the lowercase hexadecimal MD5 the blob store reports.
+fn md5_bytes(hex: &str) -> Option<[u8; 16]> {
+    let mut bytes = [0; 16];
+    if hex.len() != 32 {
+        return None;
+    }
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * index..2 * index + 2)?, 16).ok()?;
+    }
+    Some(bytes)
 }
 
 /// Serves `GET` (with `with_body`) and `HEAD` for an object.
@@ -184,6 +283,9 @@ async fn read_object(
         )
         .header(LAST_MODIFIED, httpdate::fmt_http_date(meta.modified_at))
         .header(ACCEPT_RANGES, "bytes");
+    if let Some(crc32c) = &meta.checksum_crc32c {
+        builder = builder.header(CHECKSUM_CRC32C, header_value(crc32c)?);
+    }
     for (name, value) in &meta.user_metadata {
         builder = builder.header(format!("{USER_META_PREFIX}{name}"), header_value(value)?);
     }
@@ -275,6 +377,14 @@ fn header_text(name: &str, value: &HeaderValue) -> Result<String, S3Error> {
         .to_str()
         .map(str::to_owned)
         .map_err(|_| S3Error::invalid_argument(format!("Header {name} must be visible ASCII.")))
+}
+
+/// Reads a digest header; a value that is not visible ASCII is `InvalidDigest`.
+fn header_digest(name: &str, value: &HeaderValue) -> Result<String, S3Error> {
+    value
+        .to_str()
+        .map(str::to_owned)
+        .map_err(|_| S3Error::invalid_digest(format!("Header {name} must be visible ASCII.")))
 }
 
 fn header_value(text: &str) -> Result<HeaderValue, S3Error> {

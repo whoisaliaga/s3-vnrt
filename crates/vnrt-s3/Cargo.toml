@@ -8,4 +8,5 @@ license.workspace = true
 
 [dependencies]
 vnrt-core = { path = "../vnrt-core" }
+base64.workspace = true
 percent-encoding.workspace = true

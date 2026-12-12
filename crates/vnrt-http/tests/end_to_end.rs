@@ -1,6 +1,7 @@
 //! End-to-end tests: a real TCP listener, the real server loop, a hyper client.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -10,16 +11,18 @@ use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use vnrt_core::memory::{InMemoryBlobs, InMemoryMetadata};
 use vnrt_core::{
     BlobId, BlobRef, BlobStore, BucketInfo, BucketName, ByteRange, ByteStream, Error, ListQuery,
     MetadataStore, ObjectKey, ObjectMeta, ObjectPage, Result,
 };
-use vnrt_http::App;
+use vnrt_http::{App, Limits};
 
 /// A running server and a client pointed at it.
 struct Harness {
+    addr: std::net::SocketAddr,
     base: String,
     client: Client<HttpConnector, Full<Bytes>>,
 }
@@ -43,11 +46,20 @@ impl Reply {
 
 impl Harness {
     async fn start(meta: Arc<dyn MetadataStore>, blobs: Arc<dyn BlobStore>) -> Self {
+        Self::start_with(meta, blobs, Limits::default()).await
+    }
+
+    async fn start_with(
+        meta: Arc<dyn MetadataStore>,
+        blobs: Arc<dyn BlobStore>,
+        limits: Limits,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        tokio::spawn(App::new(meta, blobs).serve(listener));
+        tokio::spawn(App::new(meta, blobs).with_limits(limits).serve(listener));
 
         Self {
+            addr,
             base: format!("http://{addr}"),
             client: Client::builder(TokioExecutor::new()).build_http(),
         }
@@ -440,4 +452,389 @@ async fn deleting_an_object_deletes_its_blob() {
         *blobs.deleted.lock().unwrap(),
         *blobs.written.lock().unwrap()
     );
+}
+
+/// MD5 of `hello world`, as `Content-MD5` carries it.
+const HELLO_MD5: &str = "XrY7u+Ae7tCTyyK7j1rNww==";
+/// CRC32C of `hello world`, as `x-amz-checksum-crc32c` carries it.
+const HELLO_CRC32C: &str = "yZRlqg==";
+
+#[tokio::test]
+async fn matching_content_md5_is_accepted() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+
+    let put = harness
+        .send(
+            Method::PUT,
+            "/docs/hello",
+            &[("content-md5", HELLO_MD5)],
+            b"hello world",
+        )
+        .await;
+
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(
+        harness.get("/docs/hello").await.body.as_ref(),
+        b"hello world"
+    );
+}
+
+#[tokio::test]
+async fn wrong_content_md5_is_bad_digest_and_keeps_nothing() {
+    let blobs = Arc::new(RecordingBlobs::default());
+    let harness = Harness::start(Arc::new(InMemoryMetadata::new()), blobs.clone()).await;
+    harness.create_bucket("docs").await;
+
+    let reply = harness
+        .send(
+            Method::PUT,
+            "/docs/hello",
+            &[("content-md5", "AAAAAAAAAAAAAAAAAAAAAA==")],
+            b"hello world",
+        )
+        .await;
+
+    assert_xml_error(&reply, StatusCode::BAD_REQUEST, "BadDigest");
+    assert!(
+        reply.text().contains(&format!(
+            "expected AAAAAAAAAAAAAAAAAAAAAA==, computed {HELLO_MD5}"
+        )),
+        "{}",
+        reply.text()
+    );
+    // The fresh blob was deleted and no metadata points at anything.
+    let written = blobs.written.lock().unwrap().clone();
+    assert_eq!(written.len(), 1);
+    assert_eq!(*blobs.deleted.lock().unwrap(), written);
+    assert_xml_error(
+        &harness.get("/docs/hello").await,
+        StatusCode::NOT_FOUND,
+        "NoSuchKey",
+    );
+}
+
+#[tokio::test]
+async fn bad_digest_leaves_an_existing_object_untouched() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+    harness.put("/docs/key", b"original").await;
+
+    for (name, value) in [
+        ("content-md5", "AAAAAAAAAAAAAAAAAAAAAA=="),
+        ("x-amz-checksum-crc32c", "AAAAAA=="),
+    ] {
+        let reply = harness
+            .send(Method::PUT, "/docs/key", &[(name, value)], b"replacement")
+            .await;
+        assert_xml_error(&reply, StatusCode::BAD_REQUEST, "BadDigest");
+    }
+
+    let get = harness.get("/docs/key").await;
+    assert_eq!(get.status, StatusCode::OK);
+    assert_eq!(get.body.as_ref(), b"original");
+    assert!(get.header("x-amz-checksum-crc32c").is_none());
+}
+
+#[tokio::test]
+async fn malformed_digest_headers_are_invalid_digest_before_any_write() {
+    let blobs = Arc::new(RecordingBlobs::default());
+    let harness = Harness::start(Arc::new(InMemoryMetadata::new()), blobs.clone()).await;
+    harness.create_bucket("docs").await;
+
+    for (name, value) in [
+        ("content-md5", "not base64!"),
+        ("content-md5", "AAAA"),
+        ("x-amz-checksum-crc32c", "%%%"),
+        ("x-amz-checksum-crc32c", HELLO_MD5),
+    ] {
+        let reply = harness
+            .send(Method::PUT, "/docs/key", &[(name, value)], b"hello world")
+            .await;
+        assert_xml_error(&reply, StatusCode::BAD_REQUEST, "InvalidDigest");
+    }
+
+    assert!(blobs.written.lock().unwrap().is_empty());
+    assert_xml_error(
+        &harness.get("/docs/key").await,
+        StatusCode::NOT_FOUND,
+        "NoSuchKey",
+    );
+}
+
+#[tokio::test]
+async fn crc32c_is_verified_stored_and_reported() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+
+    let put = harness
+        .send(
+            Method::PUT,
+            "/docs/hello",
+            &[("x-amz-checksum-crc32c", HELLO_CRC32C)],
+            b"hello world",
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(put.header("x-amz-checksum-crc32c"), Some(HELLO_CRC32C));
+
+    let get = harness.get("/docs/hello").await;
+    assert_eq!(get.body.as_ref(), b"hello world");
+    assert_eq!(get.header("x-amz-checksum-crc32c"), Some(HELLO_CRC32C));
+    let head = harness.send(Method::HEAD, "/docs/hello", &[], b"").await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(head.header("x-amz-checksum-crc32c"), Some(HELLO_CRC32C));
+
+    let wrong = harness
+        .send(
+            Method::PUT,
+            "/docs/other",
+            &[("x-amz-checksum-crc32c", "AAAAAA==")],
+            b"hello world",
+        )
+        .await;
+    assert_xml_error(&wrong, StatusCode::BAD_REQUEST, "BadDigest");
+    assert!(
+        wrong
+            .text()
+            .contains(&format!("expected AAAAAA==, computed {HELLO_CRC32C}")),
+        "{}",
+        wrong.text()
+    );
+    assert_xml_error(
+        &harness.get("/docs/other").await,
+        StatusCode::NOT_FOUND,
+        "NoSuchKey",
+    );
+}
+
+fn limited(max_object_size: u64) -> Limits {
+    Limits {
+        max_object_size,
+        ..Limits::default()
+    }
+}
+
+#[tokio::test]
+async fn declared_oversized_upload_is_refused_before_the_body() {
+    let blobs = Arc::new(RecordingBlobs::default());
+    let harness =
+        Harness::start_with(Arc::new(InMemoryMetadata::new()), blobs.clone(), limited(8)).await;
+    harness.create_bucket("docs").await;
+
+    let at_limit = harness.put("/docs/fits", b"12345678").await;
+    assert_eq!(at_limit.status, StatusCode::OK, "{}", at_limit.text());
+
+    let over = harness.put("/docs/big", b"123456789").await;
+    assert_xml_error(&over, StatusCode::BAD_REQUEST, "EntityTooLarge");
+    assert_eq!(
+        blobs.written.lock().unwrap().len(),
+        1,
+        "only the fitting one"
+    );
+    assert_xml_error(
+        &harness.get("/docs/big").await,
+        StatusCode::NOT_FOUND,
+        "NoSuchKey",
+    );
+}
+
+/// Sends raw bytes on a fresh connection and reads until the server closes it.
+async fn raw_exchange(addr: std::net::SocketAddr, request: &[u8]) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(request).await.expect("write");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .expect("server closes the connection")
+        .expect("read");
+    String::from_utf8(response).expect("utf-8 response")
+}
+
+#[tokio::test]
+async fn chunked_oversized_upload_is_cut_off_while_streaming() {
+    let blobs = Arc::new(RecordingBlobs::default());
+    let harness = Harness::start_with(
+        Arc::new(InMemoryMetadata::new()),
+        blobs.clone(),
+        limited(16),
+    )
+    .await;
+    harness.create_bucket("docs").await;
+
+    // No Content-Length: only the stream limit can catch it.
+    let request = b"PUT /docs/big HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+                    Transfer-Encoding: chunked\r\n\r\n\
+                    10\r\n0123456789abcdef\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n";
+    let response = raw_exchange(harness.addr, request).await;
+
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(
+        response.contains("<Code>EntityTooLarge</Code>"),
+        "{response}"
+    );
+    assert!(blobs.written.lock().unwrap().is_empty());
+    assert_xml_error(
+        &harness.get("/docs/big").await,
+        StatusCode::NOT_FOUND,
+        "NoSuchKey",
+    );
+}
+
+#[tokio::test]
+async fn idle_connections_are_closed_after_the_header_timeout() {
+    let harness = Harness::start_with(
+        Arc::new(InMemoryMetadata::new()),
+        Arc::new(InMemoryBlobs::new()),
+        Limits {
+            header_read_timeout: Duration::from_millis(200),
+            ..Limits::default()
+        },
+    )
+    .await;
+
+    // Silent, and stalled in the middle of a request head.
+    for request in [&b""[..], b"GET /docs/key HTTP/1.1\r\nHost: te"] {
+        let mut stream = TcpStream::connect(harness.addr).await.expect("connect");
+        stream.write_all(request).await.expect("write");
+        let mut sink = Vec::new();
+        let closed =
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut sink)).await;
+        assert!(closed.is_ok(), "connection still open after 5 s");
+    }
+}
+
+/// Reads one response head from a kept-alive connection.
+async fn read_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let read = stream.read(&mut byte).await.expect("read");
+        assert_eq!(read, 1, "closed before a full response head");
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).expect("utf-8 head")
+}
+
+#[tokio::test]
+async fn connections_beyond_the_cap_are_closed() {
+    let harness = Harness::start_with(
+        Arc::new(InMemoryMetadata::new()),
+        Arc::new(InMemoryBlobs::new()),
+        Limits {
+            max_connections: 1,
+            ..Limits::default()
+        },
+    )
+    .await;
+    let request = b"PUT /docs HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n";
+
+    // The first connection is served and stays open.
+    let mut first = TcpStream::connect(harness.addr).await.expect("connect");
+    first.write_all(request).await.expect("write");
+    assert!(read_head(&mut first).await.starts_with("HTTP/1.1 200"));
+
+    // The second is closed without an answer instead of waiting.
+    let mut second = TcpStream::connect(harness.addr).await.expect("connect");
+    let _ = second.write_all(request).await;
+    let mut sink = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut sink))
+        .await
+        .expect("over-cap connection closed promptly");
+    assert!(closed.map_or(true, |_| sink.is_empty()), "got an answer");
+
+    // Releasing the slot lets a new connection in.
+    drop(first);
+    let mut served = false;
+    for _ in 0..50 {
+        let response = raw_exchange(
+            harness.addr,
+            b"DELETE /docs HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if response.starts_with("HTTP/1.1 204") {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(served, "slot was never released");
+}
+
+#[test]
+fn default_limits_match_the_s3_single_put_limit() {
+    let limits = Limits::default();
+
+    assert_eq!(limits.max_object_size, 5_368_709_120);
+    assert_eq!(limits.max_connections, 256);
+    assert_eq!(limits.header_read_timeout, Duration::from_secs(30));
+}
+
+/// A blob store whose reads fail with a detail clients must never see.
+#[derive(Default)]
+struct FailingReads {
+    inner: InMemoryBlobs,
+}
+
+const SECRET_DETAIL: &str = "open /srv/vnrt/blobs/ab/cd: permission denied";
+
+#[async_trait]
+impl BlobStore for FailingReads {
+    async fn put(&self, body: ByteStream) -> Result<BlobRef> {
+        self.inner.put(body).await
+    }
+
+    async fn get(&self, _id: &BlobId, _range: Option<ByteRange>) -> Result<ByteStream> {
+        Err(Error::Blob(SECRET_DETAIL.into()))
+    }
+
+    async fn delete(&self, id: &BlobId) -> Result<()> {
+        self.inner.delete(id).await
+    }
+}
+
+#[tokio::test]
+async fn internal_read_failures_hide_their_details() {
+    let harness = Harness::start(
+        Arc::new(InMemoryMetadata::new()),
+        Arc::new(FailingReads::default()),
+    )
+    .await;
+    harness.create_bucket("docs").await;
+    harness.put("/docs/key", b"payload").await;
+
+    let reply = harness.get("/docs/key").await;
+
+    assert_xml_error(&reply, StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
+    let text = reply.text();
+    assert!(!text.contains("/srv/vnrt"), "{text}");
+    assert!(!text.contains("permission denied"), "{text}");
+}
+
+#[tokio::test]
+async fn overwrite_serves_the_latest_bytes() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+    harness.put("/docs/key", b"first version").await;
+
+    let second = harness.put("/docs/key", b"hello world").await;
+    assert_eq!(second.status, StatusCode::OK);
+
+    let get = harness.get("/docs/key").await;
+    assert_eq!(get.body.as_ref(), b"hello world");
+    assert_eq!(
+        get.header("etag"),
+        Some("\"5eb63bbbe01eeed093cb22bb8f5acdc3\"")
+    );
+    assert_eq!(get.header("content-length"), Some("11"));
+}
+
+#[tokio::test]
+async fn head_on_a_missing_bucket_is_404_without_a_body() {
+    let harness = Harness::in_memory().await;
+
+    let reply = harness.send(Method::HEAD, "/ghost/key", &[], b"").await;
+
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert!(reply.body.is_empty());
 }
