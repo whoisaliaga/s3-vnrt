@@ -11,6 +11,7 @@ name = "vnrt-server"
 path = "src/main.rs"
 
 [dependencies]
+vnrt-auth = { path = "../vnrt-auth" }
 vnrt-blob = { path = "../vnrt-blob" }
 vnrt-core = { path = "../vnrt-core" }
 vnrt-http = { path = "../vnrt-http" }

@@ -133,7 +133,7 @@ fn non_loopback_listen_addresses_are_warned_about() {
             "{exposed}"
         );
     }
-    assert!(EXPOSURE_WARNING.contains("authentication is not implemented"));
+    assert!(EXPOSURE_WARNING.contains("authentication is disabled"));
 
     let help = <Config as clap::CommandFactory>::command()
         .render_long_help()
