@@ -2,14 +2,16 @@
 //!
 //! [`App`] holds the two storage ports and turns S3 path-style requests
 //! (ADR-0005) into calls on them. There is no web framework: the router is
-//! [`router::route`], the handlers live in [`handlers`], and bodies stream through
-//! the adapters in [`body`] without ever being collected in memory.
+//! [`router::route`], the handlers live in [`handlers`], listings are walked in
+//! [`listing`], and bodies stream through the adapters in [`body`] without ever
+//! being collected in memory.
 //!
 //! Requests are not authenticated yet; SigV4 arrives in phase 1c. [`Limits`] bound
 //! object size, concurrent connections, and the time to send a request head.
 
 pub mod body;
 mod handlers;
+mod listing;
 pub mod router;
 
 use std::convert::Infallible;

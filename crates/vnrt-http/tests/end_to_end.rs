@@ -327,8 +327,8 @@ async fn unsupported_operations_are_not_implemented() {
     harness.create_bucket("docs").await;
 
     for (method, path, headers) in [
-        (Method::GET, "/", vec![]),
         (Method::GET, "/docs", vec![]),
+        (Method::GET, "/docs?list-type=2&encoding-type=url", vec![]),
         (Method::POST, "/docs/key?uploads", vec![]),
         (Method::PUT, "/docs/key?partNumber=1&uploadId=x", vec![]),
         (

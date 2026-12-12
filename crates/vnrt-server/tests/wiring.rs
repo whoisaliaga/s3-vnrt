@@ -254,3 +254,104 @@ async fn rejected_uploads_leave_no_blob_on_disk() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.as_ref(), b"original");
 }
+
+/// Unescaped text of every `<tag>…</tag>` element, in document order.
+fn texts(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    xml.split(open.as_str())
+        .skip(1)
+        .map(|chunk| {
+            chunk
+                .split(close.as_str())
+                .next()
+                .unwrap()
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&amp;", "&")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn listings_page_through_the_redb_index_after_a_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let keys = [
+        "a.txt",
+        "logs/2026-01.log",
+        "logs/2026-02.log",
+        "logs/nested/deep.log",
+        "z&<>\"name.txt",
+    ];
+
+    {
+        let app = build_app(&data_dir).await.expect("first start");
+        assert_eq!(
+            call(&app, Method::PUT, "/list", b"").await.0,
+            StatusCode::OK
+        );
+        for key in keys {
+            let path = format!(
+                "/list/{}",
+                key.replace('&', "%26")
+                    .replace('<', "%3C")
+                    .replace('>', "%3E")
+                    .replace('"', "%22")
+            );
+            assert_eq!(call(&app, Method::PUT, &path, b"x").await.0, StatusCode::OK);
+        }
+    }
+
+    let app = build_app(&data_dir).await.expect("second start");
+
+    let (status, body) = call(&app, Method::GET, "/", b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(texts(std::str::from_utf8(&body).unwrap(), "Name"), ["list"]);
+
+    assert_eq!(
+        call(&app, Method::HEAD, "/list", b"").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, Method::HEAD, "/ghost", b"").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Two entries per page, rolled up on `/`, resumed with the minted token.
+    let mut seen_keys = Vec::new();
+    let mut seen_prefixes = Vec::new();
+    let mut query = "/list?list-type=2&delimiter=/&max-keys=2".to_owned();
+    for _ in 0..10 {
+        let (status, body) = call(&app, Method::GET, &query, b"").await;
+        assert_eq!(status, StatusCode::OK);
+        let xml = std::str::from_utf8(&body).unwrap();
+        seen_keys.extend(texts(xml, "Key"));
+        seen_prefixes.extend(
+            xml.split("<CommonPrefixes>")
+                .skip(1)
+                .map(|chunk| texts(chunk, "Prefix").remove(0)),
+        );
+        match texts(xml, "NextContinuationToken").pop() {
+            Some(token) => {
+                query =
+                    format!("/list?list-type=2&delimiter=/&max-keys=2&continuation-token={token}")
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen_keys, ["a.txt", "z&<>\"name.txt"]);
+    assert_eq!(seen_prefixes, ["logs/"]);
+
+    let (status, body) = call(&app, Method::GET, "/list?list-type=2&prefix=logs/", b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        texts(std::str::from_utf8(&body).unwrap(), "Key"),
+        [
+            "logs/2026-01.log",
+            "logs/2026-02.log",
+            "logs/nested/deep.log"
+        ]
+    );
+}

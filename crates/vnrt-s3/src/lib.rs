@@ -9,12 +9,18 @@
 //! - [`path`] percent-decodes path segments ([`decode_path_segment`]).
 //! - [`checksum`] parses and renders the `Content-MD5` and
 //!   `x-amz-checksum-crc32c` integrity headers.
+//! - [`list`] parses `ListObjectsV2` queries, mints continuation tokens, and
+//!   writes the `ListBuckets` and `ListObjectsV2` documents.
+//! - [`xml`] is the single XML escaping helper and timestamp renderer.
 
 pub mod checksum;
 pub mod error;
+pub mod list;
 pub mod path;
 pub mod range;
+pub mod xml;
 
 pub use error::S3Error;
+pub use list::{ListObjectsV2Page, ListObjectsV2Request};
 pub use path::decode_path_segment;
 pub use range::{RangeSpec, parse_range};

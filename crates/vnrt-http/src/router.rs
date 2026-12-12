@@ -6,12 +6,13 @@
 
 use http::Method;
 use vnrt_core::{BucketName, ObjectKey};
-use vnrt_s3::{S3Error, decode_path_segment};
+use vnrt_s3::{ListObjectsV2Request, S3Error, decode_path_segment};
 
 /// Query parameters that select an S3 sub-resource or a different operation.
 ///
 /// A request carrying any of them is not a plain object or bucket operation, so
-/// it is refused as `NotImplemented` instead of being misread as one.
+/// it is refused as `NotImplemented` instead of being misread as one. The only
+/// exception is [`LIST_TYPE`] on `GET /{bucket}`, which selects `ListObjectsV2`.
 const SUBRESOURCES: &[&str] = &[
     "accelerate",
     "acl",
@@ -50,12 +51,21 @@ const SUBRESOURCES: &[&str] = &[
     "website",
 ];
 
+/// Query parameter that selects `ListObjectsV2` on `GET /{bucket}`.
+const LIST_TYPE: &str = "list-type";
+
 /// Header that turns a `PUT` into `CopyObject`.
 const COPY_SOURCE: &str = "x-amz-copy-source";
 
 /// An operation the service implements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
+    /// `GET /`
+    ListBuckets,
+    /// `HEAD /{bucket}`
+    HeadBucket(BucketName),
+    /// `GET /{bucket}?list-type=2`
+    ListObjectsV2(BucketName, ListObjectsV2Request),
     /// `PUT /{bucket}`
     CreateBucket(BucketName),
     /// `DELETE /{bucket}`
@@ -74,28 +84,43 @@ pub enum Route {
 ///
 /// Fails with `400` when the path does not decode or validate, and with
 /// `501 NotImplemented` for every S3 operation this unit does not provide.
+/// `GET /{bucket}` is `ListObjectsV2` only with `list-type=2`; without it (V1),
+/// or with `encoding-type` or `fetch-owner`, it is `501` as well.
 pub fn route<B>(request: &http::Request<B>) -> Result<Route, S3Error> {
-    if request.headers().contains_key(COPY_SOURCE) || has_subresource(request.uri().query()) {
+    let query = request.uri().query();
+    if request.headers().contains_key(COPY_SOURCE)
+        || query_names(query).any(|name| name != LIST_TYPE && SUBRESOURCES.contains(&name))
+    {
         return Err(S3Error::not_implemented());
     }
+    let lists = query_names(query).any(|name| name == LIST_TYPE);
 
+    let method = request.method();
     let path = request.uri().path().strip_prefix('/').unwrap_or_default();
     if path.is_empty() {
-        // `GET /` is ListBuckets.
-        return Err(S3Error::not_implemented());
+        return match *method {
+            Method::GET if !lists => Ok(Route::ListBuckets),
+            _ => Err(S3Error::not_implemented()),
+        };
     }
 
     let (raw_bucket, raw_key) = path.split_once('/').unwrap_or((path, ""));
     let bucket = BucketName::parse(decode_path_segment(raw_bucket)?)
         .map_err(|error| S3Error::from_domain(&error))?;
 
-    let method = request.method();
     if raw_key.is_empty() {
         return match *method {
+            Method::GET => ListObjectsV2Request::parse(query)
+                .map(|listing| Route::ListObjectsV2(bucket, listing)),
+            _ if lists => Err(S3Error::not_implemented()),
             Method::PUT => Ok(Route::CreateBucket(bucket)),
             Method::DELETE => Ok(Route::DeleteBucket(bucket)),
+            Method::HEAD => Ok(Route::HeadBucket(bucket)),
             _ => Err(S3Error::not_implemented()),
         };
+    }
+    if lists {
+        return Err(S3Error::not_implemented());
     }
 
     let key = ObjectKey::parse(decode_path_segment(raw_key)?)
@@ -109,14 +134,12 @@ pub fn route<B>(request: &http::Request<B>) -> Result<Route, S3Error> {
     }
 }
 
-/// Whether the query string names a sub-resource.
-fn has_subresource(query: Option<&str>) -> bool {
-    query.is_some_and(|query| {
-        query
-            .split('&')
-            .map(|pair| pair.split_once('=').map_or(pair, |(name, _)| name))
-            .any(|name| SUBRESOURCES.contains(&name))
-    })
+/// The raw parameter names of a query string.
+fn query_names(query: Option<&str>) -> impl Iterator<Item = &str> {
+    query
+        .unwrap_or_default()
+        .split('&')
+        .map(|pair| pair.split_once('=').map_or(pair, |(name, _)| name))
 }
 
 #[cfg(test)]
@@ -178,12 +201,45 @@ mod tests {
     }
 
     #[test]
+    fn routes_listing_operations() {
+        assert_eq!(resolve(Method::GET, "/").unwrap(), Route::ListBuckets);
+        assert_eq!(
+            resolve(Method::HEAD, "/photos").unwrap(),
+            Route::HeadBucket(bucket("photos"))
+        );
+        assert_eq!(
+            resolve(Method::GET, "/photos?list-type=2&prefix=a%2F").unwrap(),
+            Route::ListObjectsV2(
+                bucket("photos"),
+                ListObjectsV2Request::parse(Some("list-type=2&prefix=a/")).unwrap()
+            )
+        );
+        assert_eq!(
+            resolve(Method::GET, "/photos?list-type=2&continuation-token=!")
+                .unwrap_err()
+                .code(),
+            "InvalidArgument"
+        );
+    }
+
+    #[test]
     fn refuses_unimplemented_operations() {
         for (method, uri) in [
-            (Method::GET, "/"),
             (Method::GET, "/photos"),
+            (Method::GET, "/photos?prefix=a"),
+            (Method::GET, "/photos?list-type=1"),
+            (Method::GET, "/photos?list-type=2&encoding-type=url"),
+            (Method::GET, "/photos?list-type=2&fetch-owner=true"),
+            (Method::GET, "/photos?list-type=2&acl"),
+            (Method::GET, "/photos?versions"),
+            (Method::GET, "/?list-type=2"),
+            (Method::GET, "/?acl"),
+            (Method::HEAD, "/"),
+            (Method::PUT, "/photos?list-type=2"),
+            (Method::HEAD, "/photos?list-type=2"),
+            (Method::GET, "/photos/key?list-type=2"),
+            (Method::POST, "/photos"),
             (Method::POST, "/photos/key"),
-            (Method::GET, "/photos?list-type=2"),
             (Method::POST, "/photos/key?uploads"),
         ] {
             assert_eq!(

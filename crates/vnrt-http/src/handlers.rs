@@ -15,10 +15,12 @@ use http::{Method, Request, Response, StatusCode};
 use hyper::body::Body;
 use vnrt_core::{BlobId, BucketName, ByteRange, Digests, EntityTag, Error, ObjectKey, ObjectMeta};
 use vnrt_s3::checksum::{self, CHECKSUM_CRC32C, CONTENT_MD5};
-use vnrt_s3::{S3Error, parse_range};
+use vnrt_s3::list::{list_buckets_xml, list_objects_v2_xml};
+use vnrt_s3::{ListObjectsV2Page, ListObjectsV2Request, S3Error, parse_range};
 
 use crate::App;
 use crate::body::{self, ResponseBody};
+use crate::listing;
 use crate::router::{Route, route};
 
 /// Prefix of user metadata headers.
@@ -62,6 +64,9 @@ where
     B::Error: std::fmt::Display,
 {
     match route {
+        Route::ListBuckets => list_buckets(app).await,
+        Route::HeadBucket(bucket) => head_bucket(app, bucket).await,
+        Route::ListObjectsV2(bucket, listing) => list_objects_v2(app, bucket, listing).await,
         Route::CreateBucket(bucket) => create_bucket(app, bucket).await,
         Route::DeleteBucket(bucket) => delete_bucket(app, bucket).await,
         Route::PutObject(bucket, key) => put_object(app, bucket, key, request).await,
@@ -73,6 +78,58 @@ where
         }
         Route::DeleteObject(bucket, key) => delete_object(app, bucket, key).await,
     }
+}
+
+/// `GET /`: every bucket, sorted by name.
+async fn list_buckets(app: &App) -> HandlerResult {
+    let mut buckets = app.meta.list_buckets().await.map_err(domain)?;
+    buckets.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(xml_response(list_buckets_xml(&buckets)))
+}
+
+/// `HEAD /{bucket}`: `200` when the bucket exists, `404 NoSuchBucket` otherwise.
+async fn head_bucket(app: &App, bucket: BucketName) -> HandlerResult {
+    require_bucket(app, &bucket).await?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .body(body::empty())
+        .expect("valid response"))
+}
+
+/// `GET /{bucket}?list-type=2`: one page of the bucket's keys.
+async fn list_objects_v2(
+    app: &App,
+    bucket: BucketName,
+    request: ListObjectsV2Request,
+) -> HandlerResult {
+    require_bucket(app, &bucket).await?;
+    let listing = listing::list_objects(app.meta.as_ref(), &bucket, &request)
+        .await
+        .map_err(domain)?;
+    Ok(xml_response(list_objects_v2_xml(&ListObjectsV2Page {
+        bucket: bucket.as_str(),
+        request: &request,
+        contents: &listing.contents,
+        common_prefixes: &listing.common_prefixes,
+        next_after: listing.next_after.as_ref(),
+    })))
+}
+
+/// Fails with `404 NoSuchBucket` unless `bucket` exists.
+async fn require_bucket(app: &App, bucket: &BucketName) -> Result<(), S3Error> {
+    match app.meta.get_bucket(bucket).await.map_err(domain)? {
+        Some(_) => Ok(()),
+        None => Err(domain(Error::NoSuchBucket(bucket.to_string()))),
+    }
+}
+
+/// A `200` carrying a generated XML document.
+fn xml_response(xml: String) -> Response<ResponseBody> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/xml")
+        .body(body::full(xml))
+        .expect("valid response")
 }
 
 async fn create_bucket(app: &App, bucket: BucketName) -> HandlerResult {

@@ -8,6 +8,8 @@ use std::fmt;
 
 use vnrt_core::Error;
 
+use crate::xml::{DECLARATION, escape};
+
 /// Message shown for every internal failure.
 ///
 /// Internal details (paths, backend errors) are logged by the server, never sent
@@ -144,9 +146,9 @@ impl S3Error {
     /// Renders the XML body of the error response.
     pub fn to_xml(&self) -> String {
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{}</Code><Message>{}</Message></Error>",
+            "{DECLARATION}<Error><Code>{}</Code><Message>{}</Message></Error>",
             self.code,
-            escape_xml(&self.message)
+            escape(&self.message)
         )
     }
 }
@@ -163,22 +165,6 @@ impl From<&Error> for S3Error {
     fn from(error: &Error) -> Self {
         Self::from_domain(error)
     }
-}
-
-/// Escapes the five XML special characters.
-fn escape_xml(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
