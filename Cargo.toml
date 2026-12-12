@@ -15,12 +15,20 @@ license = "MIT OR Apache-2.0"
 async-trait = "0.1"
 bytes = "1"
 crc32c = "0.6"
+http = "1"
+http-body-util = "0.1"
+httpdate = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "client-legacy", "tokio"] }
 futures-util = "0.3"
 md-5 = "0.10"
+percent-encoding = "2"
 postcard = { version = "1", features = ["use-std"] }
 redb = "2.4"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = [
     "rt-multi-thread",
@@ -35,6 +43,7 @@ tokio = { version = "1", features = [
 uuid = { version = "1", features = ["v4"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.dev]
 # Shrinks build artifacts and link time. Full debug info is rarely worth the disk
