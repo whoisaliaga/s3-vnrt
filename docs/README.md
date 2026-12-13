@@ -28,6 +28,9 @@ that appears in the design but not in the API reference is a plan, not behaviour
 | [0005](adr/0005-path-style-addressing-first.md) | Path-style addressing first, virtual-host optional | Accepted |
 | [0006](adr/0006-sigv4-authentication-modes.md) | SigV4 authentication modes and the anonymous opt-out | Accepted |
 | [0007](adr/0007-listing-cursors.md) | Listing cursors and delimiter roll-up | Accepted |
+| [0008](adr/0008-versioning-by-default.md) | Versioning enabled by default | Accepted |
+| [0009](adr/0009-tls-terminated-by-proxy.md) | TLS terminated by a proxy in front | Accepted |
+| [0010](adr/0010-credentials-file.md) | Credentials in a hashed file, reloaded on SIGHUP | Accepted |
 
 ## Task records
 
