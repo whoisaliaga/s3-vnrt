@@ -15,15 +15,15 @@ use futures_util::StreamExt as _;
 
 use crate::digest::ContentDigests;
 use crate::error::{Error, Result};
-use crate::model::{BlobId, BucketInfo, BucketName, ObjectKey, ObjectMeta};
+use crate::model::{BlobId, BucketInfo, BucketName, NewObject, ObjectKey, ObjectMeta, VersionId};
 use crate::store::{
-    BlobRef, BlobStore, ByteRange, ByteStream, ListQuery, MetadataStore, ObjectPage,
+    BlobRef, BlobStore, ByteRange, ByteStream, DeleteOutcome, ListQuery, MetadataStore, ObjectPage,
 };
 
-/// A [`MetadataStore`] kept in a `BTreeMap`.
+/// A [`MetadataStore`] kept in `BTreeMap`s.
 ///
-/// The key ordering of the map reproduces the ordering contract of the trait, so
-/// tests exercise the same listing semantics as the real backend.
+/// The key ordering of the maps reproduces the ordering contract of the trait, so
+/// tests exercise the same listing and versioning semantics as the real backend.
 #[derive(Debug, Default)]
 pub struct InMemoryMetadata {
     state: Mutex<MetadataState>,
@@ -32,7 +32,42 @@ pub struct InMemoryMetadata {
 #[derive(Debug, Default)]
 struct MetadataState {
     buckets: BTreeMap<BucketName, BucketInfo>,
-    objects: BTreeMap<(BucketName, ObjectKey), ObjectMeta>,
+    /// Every version of every object, oldest first within a key.
+    versions: BTreeMap<(BucketName, ObjectKey, VersionId), ObjectMeta>,
+    /// The version a read without a version id resolves to.
+    current: BTreeMap<(BucketName, ObjectKey), VersionId>,
+}
+
+impl MetadataState {
+    fn require_bucket(&self, bucket: &BucketName) -> Result<()> {
+        if self.buckets.contains_key(bucket) {
+            Ok(())
+        } else {
+            Err(Error::NoSuchBucket(bucket.to_string()))
+        }
+    }
+
+    /// Stores `meta` as a new version and makes it current.
+    fn add_version(&mut self, meta: ObjectMeta) {
+        let (bucket, key, version) = (
+            meta.bucket.clone(),
+            meta.key.clone(),
+            meta.version_id.clone(),
+        );
+        self.current
+            .insert((bucket.clone(), key.clone()), version.clone());
+        self.versions.insert((bucket, key, version), meta);
+    }
+
+    /// The newest remaining version of a key: `null` is the oldest possible id,
+    /// so the range covers every version of the key and nothing else.
+    fn newest_version(&self, bucket: &BucketName, key: &ObjectKey) -> Option<VersionId> {
+        self.versions
+            .range((bucket.clone(), key.clone(), VersionId::null())..)
+            .take_while(|((owner, name, _), _)| owner == bucket && name == key)
+            .last()
+            .map(|((_, _, version), _)| version.clone())
+    }
 }
 
 impl InMemoryMetadata {
@@ -69,10 +104,8 @@ impl MetadataStore for InMemoryMetadata {
 
     async fn delete_bucket(&self, bucket: &BucketName) -> Result<()> {
         let mut state = self.lock();
-        if !state.buckets.contains_key(bucket) {
-            return Err(Error::NoSuchBucket(bucket.to_string()));
-        }
-        if state.objects.keys().any(|(owner, _)| owner == bucket) {
+        state.require_bucket(bucket)?;
+        if state.versions.keys().any(|(owner, _, _)| owner == bucket) {
             return Err(Error::BucketNotEmpty(bucket.to_string()));
         }
         state.buckets.remove(bucket);
@@ -87,22 +120,31 @@ impl MetadataStore for InMemoryMetadata {
         Ok(self.lock().buckets.values().cloned().collect())
     }
 
-    async fn put_object(&self, meta: &ObjectMeta) -> Result<()> {
+    async fn put_object(&self, object: &NewObject) -> Result<VersionId> {
         let mut state = self.lock();
-        if !state.buckets.contains_key(&meta.bucket) {
-            return Err(Error::NoSuchBucket(meta.bucket.to_string()));
-        }
-        state
-            .objects
-            .insert((meta.bucket.clone(), meta.key.clone()), meta.clone());
-        Ok(())
+        state.require_bucket(&object.bucket)?;
+        let version = VersionId::generate();
+        state.add_version(object.clone().into_version(version.clone()));
+        Ok(version)
     }
 
-    async fn get_object(&self, bucket: &BucketName, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
-        Ok(self
-            .lock()
-            .objects
-            .get(&(bucket.clone(), key.clone()))
+    async fn get_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version: Option<&VersionId>,
+    ) -> Result<Option<ObjectMeta>> {
+        let state = self.lock();
+        let version = match version {
+            Some(version) => version.clone(),
+            None => match state.current.get(&(bucket.clone(), key.clone())) {
+                Some(current) => current.clone(),
+                None => return Ok(None),
+            },
+        };
+        Ok(state
+            .versions
+            .get(&(bucket.clone(), key.clone(), version))
             .cloned())
     }
 
@@ -110,15 +152,43 @@ impl MetadataStore for InMemoryMetadata {
         &self,
         bucket: &BucketName,
         key: &ObjectKey,
-    ) -> Result<Option<ObjectMeta>> {
-        Ok(self.lock().objects.remove(&(bucket.clone(), key.clone())))
+        version: Option<&VersionId>,
+    ) -> Result<DeleteOutcome> {
+        let mut state = self.lock();
+        state.require_bucket(bucket)?;
+
+        let Some(version) = version else {
+            let marker = VersionId::generate();
+            state.add_version(ObjectMeta::delete_marker(
+                bucket.clone(),
+                key.clone(),
+                marker.clone(),
+                SystemTime::now(),
+            ));
+            return Ok(DeleteOutcome::MarkerCreated(marker));
+        };
+
+        let Some(removed) = state
+            .versions
+            .remove(&(bucket.clone(), key.clone(), version.clone()))
+        else {
+            return Ok(DeleteOutcome::VersionNotFound);
+        };
+        let pointer = (bucket.clone(), key.clone());
+        if state.current.get(&pointer) == Some(version) {
+            match state.newest_version(bucket, key) {
+                Some(newest) => state.current.insert(pointer, newest),
+                None => state.current.remove(&pointer),
+            };
+        }
+        Ok(DeleteOutcome::VersionRemoved(removed))
     }
 
     async fn list_objects(&self, query: ListQuery<'_>) -> Result<ObjectPage> {
         let state = self.lock();
 
         let mut matching = state
-            .objects
+            .current
             .iter()
             .filter(|((bucket, _), _)| bucket == query.bucket)
             .filter(|((_, key), _)| key.as_str().starts_with(query.prefix))
@@ -127,7 +197,13 @@ impl MetadataStore for InMemoryMetadata {
                     .start_after
                     .is_none_or(|after| key.as_str() > after.as_str())
             })
-            .map(|(_, meta)| meta.clone());
+            .filter_map(|((bucket, key), version)| {
+                state
+                    .versions
+                    .get(&(bucket.clone(), key.clone(), version.clone()))
+            })
+            .filter(|meta| !meta.is_delete_marker)
+            .cloned();
 
         // One extra object tells us whether another page exists without a second
         // query, which is the same trick the real backend will use.

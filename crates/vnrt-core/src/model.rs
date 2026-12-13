@@ -8,9 +8,11 @@
 //! inner field directly and therefore skips validation; that is acceptable because
 //! only our own adapters write these values, into storage that only we control.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -207,6 +209,119 @@ impl fmt::Display for BlobId {
     }
 }
 
+/// Text of the reserved version id that objects stored before versioning
+/// (ADR-0008) were adopted under, as S3 reports unversioned objects.
+const NULL_VERSION: &str = "null";
+
+/// Hexadecimal digits of the time prefix of a minted version id.
+const VERSION_TIME_DIGITS: usize = 16;
+/// Hexadecimal digits of the random suffix of a minted version id.
+const VERSION_RANDOM_DIGITS: usize = 8;
+/// Length of a minted version id.
+const VERSION_LEN: usize = VERSION_TIME_DIGITS + VERSION_RANDOM_DIGITS;
+
+/// Last time prefix handed out, so minted ids strictly increase within a
+/// process even when the clock stands still or steps back.
+static LAST_VERSION_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// Identity of one version of an object (ADR-0008).
+///
+/// Version ids are minted by the server, never supplied by clients, and are
+/// opaque to them. A minted id is 24 lowercase hexadecimal characters: 16 for
+/// the microseconds since the Unix epoch, strictly increasing within a
+/// process, then 8 random ones. Minted ids therefore sort by age, byte-wise.
+///
+/// The one other valid id is the reserved `null`, adopted by every object stored
+/// before versioning existed. It is older than every minted id: [`Ord`] puts it
+/// first, although it sorts last byte-wise.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VersionId(String);
+
+impl VersionId {
+    /// Mints a fresh version id, newer than every id minted before it by this
+    /// process.
+    pub fn generate() -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+            });
+        let mut previous = LAST_VERSION_MICROS.load(AtomicOrdering::Relaxed);
+        let micros = loop {
+            let next = now.max(previous.saturating_add(1));
+            match LAST_VERSION_MICROS.compare_exchange_weak(
+                previous,
+                next,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => previous = actual,
+            }
+        };
+        let random = uuid::Uuid::new_v4().as_bytes()[..4]
+            .iter()
+            .fold(0u32, |acc, byte| (acc << 8) | u32::from(*byte));
+        Self(format!("{micros:016x}{random:08x}"))
+    }
+
+    /// The reserved id of objects stored before versioning.
+    pub fn null() -> Self {
+        Self(NULL_VERSION.to_owned())
+    }
+
+    /// Validates a version id received from a client.
+    ///
+    /// Only `null` and the shape [`VersionId::generate`] mints are accepted, so
+    /// a malformed id is refused before it reaches storage.
+    pub fn parse(raw: impl Into<String>) -> Result<Self> {
+        let raw = raw.into();
+        let minted = raw.len() == VERSION_LEN
+            && raw
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if raw == NULL_VERSION || minted {
+            Ok(Self(raw))
+        } else {
+            Err(Error::InvalidVersionId(raw))
+        }
+    }
+
+    /// Whether this is the reserved id of objects stored before versioning.
+    pub fn is_null(&self) -> bool {
+        self.0 == NULL_VERSION
+    }
+
+    /// Borrows the id as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Ord for VersionId {
+    /// Orders by age: `null` first, then minted ids by their time prefix.
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.is_null(), other.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => self.0.cmp(&other.0),
+        }
+    }
+}
+
+impl PartialOrd for VersionId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for VersionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 /// A bucket and when it was created.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketInfo {
@@ -216,9 +331,10 @@ pub struct BucketInfo {
     pub created_at: SystemTime,
 }
 
-/// Everything the service knows about one object beyond its bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObjectMeta {
+/// An object about to be stored: everything a `PUT` knows before the metadata
+/// store assigns it a [`VersionId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewObject {
     /// Bucket that owns the object.
     pub bucket: BucketName,
     /// Key inside the bucket.
@@ -233,10 +349,85 @@ pub struct ObjectMeta {
     pub user_metadata: BTreeMap<String, String>,
     /// Base64 CRC32C of the body, when the client supplied or required one.
     pub checksum_crc32c: Option<String>,
-    /// Blob holding the bytes.
+    /// Blob holding the bytes, already durable (ADR-0003).
     pub blob: BlobId,
     /// Last modification time, as reported by `Last-Modified`.
     pub modified_at: SystemTime,
+}
+
+impl NewObject {
+    /// The version record this object becomes under `version_id`.
+    pub fn into_version(self, version_id: VersionId) -> ObjectMeta {
+        ObjectMeta {
+            bucket: self.bucket,
+            key: self.key,
+            version_id,
+            is_delete_marker: false,
+            size: self.size,
+            etag: self.etag,
+            content_type: self.content_type,
+            user_metadata: self.user_metadata,
+            checksum_crc32c: self.checksum_crc32c,
+            blob: Some(self.blob),
+            modified_at: self.modified_at,
+        }
+    }
+}
+
+/// One version of an object: everything the service knows about it beyond its
+/// bytes.
+///
+/// A version is either data, owning exactly one blob, or a delete marker
+/// (ADR-0008 §3), which owns no blob, has size 0 and an empty entity tag, and
+/// makes a plain read of its key answer `404`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectMeta {
+    /// Bucket that owns the object.
+    pub bucket: BucketName,
+    /// Key inside the bucket.
+    pub key: ObjectKey,
+    /// Identity of this version.
+    pub version_id: VersionId,
+    /// Whether this version is a delete marker rather than data.
+    pub is_delete_marker: bool,
+    /// Size of the blob in bytes.
+    pub size: u64,
+    /// Entity tag reported to clients.
+    pub etag: EntityTag,
+    /// Value of `Content-Type`, when the client sent one.
+    pub content_type: Option<String>,
+    /// Client-supplied metadata, that is, the `x-amz-meta-*` headers.
+    pub user_metadata: BTreeMap<String, String>,
+    /// Base64 CRC32C of the body, when the client supplied or required one.
+    pub checksum_crc32c: Option<String>,
+    /// Blob holding the bytes; `None` exactly for a delete marker.
+    pub blob: Option<BlobId>,
+    /// Last modification time, as reported by `Last-Modified`.
+    pub modified_at: SystemTime,
+}
+
+impl ObjectMeta {
+    /// A delete marker for `key`, created at `modified_at`.
+    pub fn delete_marker(
+        bucket: BucketName,
+        key: ObjectKey,
+        version_id: VersionId,
+        modified_at: SystemTime,
+    ) -> Self {
+        Self {
+            bucket,
+            key,
+            version_id,
+            is_delete_marker: true,
+            size: 0,
+            etag: EntityTag::from_md5_hex(String::new()),
+            content_type: None,
+            user_metadata: BTreeMap::new(),
+            checksum_crc32c: None,
+            blob: None,
+            modified_at,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -300,6 +491,49 @@ mod tests {
         let tag = EntityTag::from_md5_hex("5eb63bbbe01eeed093cb22bb8f5acdc3");
 
         assert_eq!(tag.to_string(), "\"5eb63bbbe01eeed093cb22bb8f5acdc3\"");
+    }
+
+    #[test]
+    fn minted_version_ids_are_distinct_valid_and_increasing() {
+        let ids: Vec<VersionId> = (0..64).map(|_| VersionId::generate()).collect();
+
+        for pair in ids.windows(2) {
+            assert!(pair[0] < pair[1], "{} < {}", pair[0], pair[1]);
+            assert!(
+                pair[0].as_str() < pair[1].as_str(),
+                "byte order is age order"
+            );
+        }
+        for id in &ids {
+            assert_eq!(VersionId::parse(id.as_str()).expect("round trip"), *id);
+            assert!(!id.is_null());
+        }
+    }
+
+    #[test]
+    fn null_version_is_the_oldest() {
+        let null = VersionId::parse("null").expect("reserved id");
+
+        assert!(null.is_null());
+        assert_eq!(null, VersionId::null());
+        assert!(null < VersionId::generate());
+    }
+
+    #[test]
+    fn rejects_malformed_version_ids() {
+        for raw in [
+            "",
+            "NULL",
+            "abc",
+            "0123456789abcdef0123456g",
+            "0123456789ABCDEF01234567",
+            "0123456789abcdef012345678",
+        ] {
+            assert!(
+                matches!(VersionId::parse(raw), Err(Error::InvalidVersionId(_))),
+                "expected {raw:?} to be rejected"
+            );
+        }
     }
 
     #[test]

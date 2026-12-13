@@ -6,7 +6,10 @@ use std::time::SystemTime;
 
 use tempfile::TempDir;
 use vnrt_core::contract;
-use vnrt_core::{BlobId, BucketName, EntityTag, ListQuery, MetadataStore, ObjectKey, ObjectMeta};
+use vnrt_core::{
+    BlobId, BucketName, DeleteOutcome, EntityTag, ListQuery, MetadataStore, NewObject, ObjectKey,
+    VersionId,
+};
 use vnrt_meta::RedbMetadata;
 
 async fn open_temp() -> (TempDir, RedbMetadata) {
@@ -17,8 +20,8 @@ async fn open_temp() -> (TempDir, RedbMetadata) {
     (dir, store)
 }
 
-fn object_meta(owner: &BucketName, name: &str) -> ObjectMeta {
-    ObjectMeta {
+fn object_meta(owner: &BucketName, name: &str) -> NewObject {
+    NewObject {
         bucket: owner.clone(),
         key: ObjectKey::parse(name).expect("valid key"),
         size: 11,
@@ -44,7 +47,18 @@ async fn entries_survive_reopening_the_database() {
     let owner = BucketName::parse("persisted").expect("valid name");
     store.create_bucket(&owner).await.expect("create");
     let meta = object_meta(&owner, "notes/today.md");
-    store.put_object(&meta).await.expect("put");
+    let first = store.put_object(&meta).await.expect("put");
+    let second = store
+        .put_object(&object_meta(&owner, "notes/today.md"))
+        .await
+        .expect("put again");
+    let DeleteOutcome::MarkerCreated(marker) = store
+        .delete_object(&owner, &meta.key, None)
+        .await
+        .expect("mark")
+    else {
+        panic!("expected a marker");
+    };
 
     drop(store);
     let reopened = RedbMetadata::open(dir.path().join("meta.redb"))
@@ -52,11 +66,32 @@ async fn entries_survive_reopening_the_database() {
         .expect("reopen");
 
     let read_back = reopened
-        .get_object(&owner, &meta.key)
+        .get_object(&owner, &meta.key, Some(&first))
         .await
         .expect("get")
         .expect("object is still indexed");
-    assert_eq!(read_back, meta);
+    assert_eq!(read_back, meta.clone().into_version(first));
+    let current = reopened
+        .get_object(&owner, &meta.key, None)
+        .await
+        .expect("get")
+        .expect("current version is still indexed");
+    assert!(current.is_delete_marker);
+    assert_eq!(current.version_id, marker);
+    // Removing the marker after the restart restores the newest data version.
+    reopened
+        .delete_object(&owner, &meta.key, Some(&marker))
+        .await
+        .expect("remove marker");
+    assert_eq!(
+        reopened
+            .get_object(&owner, &meta.key, None)
+            .await
+            .expect("get")
+            .expect("restored")
+            .version_id,
+        second
+    );
     assert!(reopened.get_bucket(&owner).await.expect("get").is_some());
 }
 
@@ -109,10 +144,178 @@ async fn a_refused_write_leaves_the_database_unchanged() {
     );
     assert!(
         store
-            .get_object(&ghost, &meta.key)
+            .get_object(&ghost, &meta.key, None)
             .await
             .expect("get")
             .is_none(),
         "the refused object was never written"
     );
+}
+
+/// The tables and record layout of a database written before versioning
+/// (ADR-0008), reproduced byte for byte: the `objects` table keyed by
+/// `(bucket, key)`, holding postcard-encoded records without version fields.
+mod unversioned {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::time::SystemTime;
+
+    use redb::{Database, TableDefinition};
+    use serde::Serialize;
+    use vnrt_core::{BlobId, BucketInfo, BucketName, EntityTag, ObjectKey};
+
+    const BUCKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("buckets");
+    const OBJECTS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("objects");
+
+    /// `ObjectMeta` exactly as it was serialized before versioning.
+    #[derive(Serialize)]
+    pub struct Object {
+        pub bucket: BucketName,
+        pub key: ObjectKey,
+        pub size: u64,
+        pub etag: EntityTag,
+        pub content_type: Option<String>,
+        pub user_metadata: BTreeMap<String, String>,
+        pub checksum_crc32c: Option<String>,
+        pub blob: BlobId,
+        pub modified_at: SystemTime,
+    }
+
+    /// Writes a database the way the previous release did.
+    pub fn write(path: &Path, bucket: &BucketName, objects: &[Object]) {
+        let db = Database::create(path).expect("create legacy database");
+        let write = db.begin_write().expect("begin");
+        {
+            let mut buckets = write.open_table(BUCKETS).expect("buckets");
+            let info = BucketInfo {
+                name: bucket.clone(),
+                created_at: SystemTime::now(),
+            };
+            buckets
+                .insert(
+                    bucket.as_str(),
+                    postcard::to_stdvec(&info).expect("encode").as_slice(),
+                )
+                .expect("insert bucket");
+            let mut table = write.open_table(OBJECTS).expect("objects");
+            for object in objects {
+                table
+                    .insert(
+                        (object.bucket.as_str(), object.key.as_str()),
+                        postcard::to_stdvec(object).expect("encode").as_slice(),
+                    )
+                    .expect("insert object");
+            }
+        }
+        write.commit().expect("commit");
+    }
+}
+
+fn unversioned_object(owner: &BucketName, name: &str) -> unversioned::Object {
+    let meta = object_meta(owner, name);
+    unversioned::Object {
+        bucket: meta.bucket,
+        key: meta.key,
+        size: meta.size,
+        etag: meta.etag,
+        content_type: meta.content_type,
+        user_metadata: meta.user_metadata,
+        checksum_crc32c: meta.checksum_crc32c,
+        blob: meta.blob,
+        modified_at: meta.modified_at,
+    }
+}
+
+#[tokio::test]
+async fn an_unversioned_database_is_adopted_as_the_null_version() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("meta.redb");
+    let owner = BucketName::parse("legacy").expect("valid name");
+    let legacy = [
+        unversioned_object(&owner, "a/one.txt"),
+        unversioned_object(&owner, "b/two.txt"),
+    ];
+    unversioned::write(&path, &owner, &legacy);
+
+    let store = RedbMetadata::open(&path).await.expect("open and migrate");
+
+    for object in &legacy {
+        let current = store
+            .get_object(&owner, &object.key, None)
+            .await
+            .expect("get")
+            .expect("legacy object still served");
+        let named = store
+            .get_object(&owner, &object.key, Some(&VersionId::null()))
+            .await
+            .expect("get null")
+            .expect("legacy object is version null");
+        assert_eq!(current, named);
+        assert!(current.version_id.is_null());
+        assert!(!current.is_delete_marker);
+        assert_eq!(current.blob, Some(object.blob));
+        assert_eq!(current.size, object.size);
+        assert_eq!(current.etag, object.etag);
+        assert_eq!(current.content_type, object.content_type);
+        assert_eq!(current.user_metadata, object.user_metadata);
+        assert_eq!(current.checksum_crc32c, object.checksum_crc32c);
+        assert_eq!(current.modified_at, object.modified_at);
+    }
+    let listed = store
+        .list_objects(ListQuery {
+            bucket: &owner,
+            prefix: "",
+            start_after: None,
+            limit: 10,
+        })
+        .await
+        .expect("list");
+    let names: Vec<_> = listed.objects.iter().map(|m| m.key.to_string()).collect();
+    assert_eq!(names, ["a/one.txt", "b/two.txt"]);
+
+    // A new write after the migration is newer than the adopted version, and
+    // removing it brings the adopted version back.
+    let key = &legacy[0].key;
+    let newer = store
+        .put_object(&object_meta(&owner, key.as_str()))
+        .await
+        .expect("put after migration");
+    assert_eq!(
+        store
+            .get_object(&owner, key, None)
+            .await
+            .expect("get")
+            .expect("current")
+            .version_id,
+        newer
+    );
+    store
+        .delete_object(&owner, key, Some(&newer))
+        .await
+        .expect("remove newer");
+    assert!(
+        store
+            .get_object(&owner, key, None)
+            .await
+            .expect("get")
+            .expect("current")
+            .version_id
+            .is_null(),
+        "the adopted version is current again"
+    );
+
+    // The migration ran once: reopening keeps every version and the bucket.
+    drop(store);
+    let reopened = RedbMetadata::open(&path).await.expect("reopen");
+    assert!(
+        reopened
+            .get_object(&owner, &legacy[1].key, Some(&VersionId::null()))
+            .await
+            .expect("get")
+            .is_some()
+    );
+    assert!(matches!(
+        reopened.delete_bucket(&owner).await,
+        Err(vnrt_core::Error::BucketNotEmpty(_))
+    ));
 }

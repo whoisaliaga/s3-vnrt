@@ -20,7 +20,7 @@ async fn in_memory_metadata_store_satisfies_the_contract() {
 async fn in_memory_metadata_store_keeps_listing_consistent_across_pages() {
     // Guards the cursor rule that the contract suite only samples: walking every
     // page must yield each key exactly once, whatever the page size.
-    use vnrt_core::{BucketName, ListQuery, MetadataStore, ObjectKey, ObjectMeta};
+    use vnrt_core::{BucketName, ListQuery, MetadataStore, NewObject, ObjectKey};
 
     let store = InMemoryMetadata::new();
     let owner = BucketName::parse("paging").expect("valid name");
@@ -28,7 +28,7 @@ async fn in_memory_metadata_store_keeps_listing_consistent_across_pages() {
     for index in 0..25 {
         let name = ObjectKey::parse(format!("item-{index:03}")).expect("valid key");
         store
-            .put_object(&ObjectMeta {
+            .put_object(&NewObject {
                 bucket: owner.clone(),
                 key: name,
                 size: 0,

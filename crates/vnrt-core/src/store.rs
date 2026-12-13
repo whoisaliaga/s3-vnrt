@@ -17,7 +17,7 @@ use futures_util::Stream;
 
 use crate::digest::Digests;
 use crate::error::Result;
-use crate::model::{BlobId, BucketInfo, BucketName, ObjectKey, ObjectMeta};
+use crate::model::{BlobId, BucketInfo, BucketName, NewObject, ObjectKey, ObjectMeta, VersionId};
 
 /// A stream of body bytes, as it arrives from the network or leaves for a client.
 ///
@@ -104,6 +104,19 @@ pub struct ListQuery<'a> {
     pub limit: usize,
 }
 
+/// What [`MetadataStore::delete_object`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// No version was named: a delete marker with this id is now the current
+    /// version, and every earlier version is untouched.
+    MarkerCreated(VersionId),
+    /// The named version was removed for good. Its record is returned so the
+    /// caller can delete the blob it owned, if any, now that nothing points at it.
+    VersionRemoved(ObjectMeta),
+    /// The named version does not exist under this key; nothing changed.
+    VersionNotFound,
+}
+
 /// One page of a listing, plus where the next page starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectPage {
@@ -113,7 +126,12 @@ pub struct ObjectPage {
     pub next_after: Option<ObjectKey>,
 }
 
-/// Holds buckets and the index of objects to blobs.
+/// Holds buckets and the index of object versions to blobs.
+///
+/// Every bucket is versioned (ADR-0008): a write never replaces a version, it
+/// adds one. Each key has a *current* version, the one a read without a version
+/// id resolves to; the version history and the current pointer change in the
+/// same transaction, so the pointer never names a version that does not exist.
 ///
 /// Every method is transactional from the caller's point of view: a concurrent
 /// read sees either the state before a write or the state after it.
@@ -124,8 +142,8 @@ pub trait MetadataStore: Send + Sync + 'static {
 
     /// Deletes an empty bucket.
     ///
-    /// Fails with [`crate::Error::BucketNotEmpty`] when objects remain, so a client
-    /// can never delete data by accident.
+    /// Fails with [`crate::Error::BucketNotEmpty`] while any version remains,
+    /// delete markers included, so a client can never delete data by accident.
     async fn delete_bucket(&self, bucket: &BucketName) -> Result<()>;
 
     /// Returns the bucket, or `None` when it does not exist.
@@ -134,21 +152,43 @@ pub trait MetadataStore: Send + Sync + 'static {
     /// Lists every bucket, in name order.
     async fn list_buckets(&self) -> Result<Vec<BucketInfo>>;
 
-    /// Inserts or replaces the metadata of an object.
-    async fn put_object(&self, meta: &ObjectMeta) -> Result<()>;
+    /// Stores `object` as a new version, makes it current, and returns the
+    /// version id it minted. Earlier versions of the key are never touched.
+    ///
+    /// Fails with [`crate::Error::NoSuchBucket`], storing nothing, when the
+    /// bucket does not exist.
+    async fn put_object(&self, object: &NewObject) -> Result<VersionId>;
 
-    /// Returns the metadata of an object, or `None` when the key does not exist.
-    async fn get_object(&self, bucket: &BucketName, key: &ObjectKey) -> Result<Option<ObjectMeta>>;
+    /// Returns one version of an object: the named `version`, or the current one
+    /// when `version` is `None`. `None` means no such version or key.
+    ///
+    /// The current version may be a delete marker; callers check
+    /// [`ObjectMeta::is_delete_marker`] before reading a blob.
+    async fn get_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version: Option<&VersionId>,
+    ) -> Result<Option<ObjectMeta>>;
 
-    /// Removes an object and returns the metadata it had, so the caller can delete
-    /// the blob it pointed at.
+    /// Deletes an object without destroying data, or one named version for good.
+    ///
+    /// Without `version`, a delete marker becomes the current version and
+    /// nothing is removed. With it, exactly that version is removed; when it was
+    /// current, the newest remaining version becomes current, and when none
+    /// remains the key disappears. Only a removed version's blob may then be
+    /// deleted, by the caller.
+    ///
+    /// Fails with [`crate::Error::NoSuchBucket`] when the bucket does not exist.
     async fn delete_object(
         &self,
         bucket: &BucketName,
         key: &ObjectKey,
-    ) -> Result<Option<ObjectMeta>>;
+        version: Option<&VersionId>,
+    ) -> Result<DeleteOutcome>;
 
-    /// Lists at most `query.limit` objects of one bucket.
+    /// Lists at most `query.limit` objects of one bucket: the current version of
+    /// each key, skipping keys whose current version is a delete marker.
     ///
     /// Keys come back in lexicographic UTF-8 byte order, which is the order S3
     /// guaranteed long before it promised list consistency. Callers resume with

@@ -32,6 +32,10 @@ pub enum Error {
     #[error("invalid object key: {0}")]
     InvalidObjectKey(String),
 
+    /// A client-supplied version id is not one this service could have minted.
+    #[error("invalid version id: {0}")]
+    InvalidVersionId(String),
+
     /// The requested byte range does not fit the object.
     #[error("invalid byte range")]
     InvalidRange,

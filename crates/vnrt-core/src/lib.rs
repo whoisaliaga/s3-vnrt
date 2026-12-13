@@ -5,7 +5,7 @@
 //! adapters depend on this crate, never the other way around (ADR-0001).
 //!
 //! - [`model`] holds the validated value types: [`BucketName`], [`ObjectKey`],
-//!   [`ObjectMeta`], [`BlobId`], [`EntityTag`].
+//!   [`ObjectMeta`], [`NewObject`], [`VersionId`], [`BlobId`], [`EntityTag`].
 //! - [`store`] declares the ports every backend implements: [`MetadataStore`]
 //!   and [`BlobStore`].
 //! - [`digest`] computes the content digests the S3 contract requires.
@@ -21,5 +21,9 @@ pub mod store;
 
 pub use digest::{ContentDigests, Digests};
 pub use error::{Error, Result};
-pub use model::{BlobId, BucketInfo, BucketName, EntityTag, ObjectKey, ObjectMeta};
-pub use store::{BlobRef, BlobStore, ByteRange, ByteStream, ListQuery, MetadataStore, ObjectPage};
+pub use model::{
+    BlobId, BucketInfo, BucketName, EntityTag, NewObject, ObjectKey, ObjectMeta, VersionId,
+};
+pub use store::{
+    BlobRef, BlobStore, ByteRange, ByteStream, DeleteOutcome, ListQuery, MetadataStore, ObjectPage,
+};

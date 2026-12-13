@@ -24,8 +24,10 @@ use futures_util::{StreamExt as _, stream};
 
 use crate::digest::ContentDigests;
 use crate::error::Error;
-use crate::model::{BlobId, BucketName, EntityTag, ObjectKey, ObjectMeta};
-use crate::store::{BlobStore, ByteRange, ByteStream, ListQuery, MetadataStore, ObjectPage};
+use crate::model::{BlobId, BucketName, EntityTag, NewObject, ObjectKey, ObjectMeta, VersionId};
+use crate::store::{
+    BlobStore, ByteRange, ByteStream, DeleteOutcome, ListQuery, MetadataStore, ObjectPage,
+};
 
 const PAYLOAD: &[u8] = b"hello world";
 const PAYLOAD_MD5: &str = "5eb63bbbe01eeed093cb22bb8f5acdc3";
@@ -163,8 +165,8 @@ fn key(name: &str) -> ObjectKey {
     ObjectKey::parse(name).expect("valid key")
 }
 
-fn object_meta(owner: &BucketName, name: &ObjectKey) -> ObjectMeta {
-    ObjectMeta {
+fn object_meta(owner: &BucketName, name: &ObjectKey) -> NewObject {
+    NewObject {
         bucket: owner.clone(),
         key: name.clone(),
         size: PAYLOAD.len() as u64,
@@ -191,9 +193,17 @@ pub async fn metadata_store_contract<S: MetadataStore>(store: &S) {
     buckets_are_unique_until_deleted(store).await;
     a_bucket_with_objects_cannot_be_deleted(store).await;
     objects_cannot_land_in_a_missing_bucket(store).await;
-    deleting_an_object_returns_its_metadata(store).await;
+    deleting_a_named_version_returns_its_record(store).await;
     listing_is_ordered_filtered_and_paginated(store).await;
     listing_scopes_by_bucket(store).await;
+    every_put_creates_a_new_version(store).await;
+    deleting_without_a_version_creates_a_marker(store).await;
+    removing_current_versions_restores_the_previous_ones(store).await;
+    removing_an_old_version_keeps_the_current_one(store).await;
+    unknown_versions_are_absent_and_change_nothing(store).await;
+    deleting_in_a_missing_bucket_is_refused(store).await;
+    a_bucket_holding_only_a_marker_cannot_be_deleted(store).await;
+    listing_skips_delete_markers_without_false_truncation(store).await;
 }
 
 async fn buckets_are_unique_until_deleted<S: MetadataStore>(store: &S) {
@@ -235,7 +245,7 @@ async fn a_bucket_with_objects_cannot_be_deleted<S: MetadataStore>(store: &S) {
     );
     assert!(
         store
-            .get_object(&owner, &member)
+            .get_object(&owner, &member, None)
             .await
             .expect("get")
             .is_some(),
@@ -255,7 +265,7 @@ async fn objects_cannot_land_in_a_missing_bucket<S: MetadataStore>(store: &S) {
     );
     assert!(
         store
-            .get_object(&ghost, &member)
+            .get_object(&ghost, &member, None)
             .await
             .expect("get")
             .is_none(),
@@ -263,25 +273,44 @@ async fn objects_cannot_land_in_a_missing_bucket<S: MetadataStore>(store: &S) {
     );
 }
 
-async fn deleting_an_object_returns_its_metadata<S: MetadataStore>(store: &S) {
+async fn deleting_a_named_version_returns_its_record<S: MetadataStore>(store: &S) {
     let owner = bucket("contract-delete");
     let member = key("report.pdf");
     store.create_bucket(&owner).await.expect("create");
     let meta = object_meta(&owner, &member);
-    store.put_object(&meta).await.expect("put object");
+    let version = store.put_object(&meta).await.expect("put object");
 
-    let removed = store.delete_object(&owner, &member).await.expect("delete");
+    let removed = store
+        .delete_object(&owner, &member, Some(&version))
+        .await
+        .expect("delete");
     let again = store
-        .delete_object(&owner, &member)
+        .delete_object(&owner, &member, Some(&version))
         .await
         .expect("delete again");
 
     assert_eq!(
-        removed.expect("metadata returned").blob,
-        meta.blob,
-        "the removed metadata is returned so its blob can be cleaned up"
+        removed,
+        DeleteOutcome::VersionRemoved(meta.clone().into_version(version.clone())),
+        "the removed record is returned so its blob can be cleaned up"
     );
-    assert!(again.is_none(), "deleting a missing object returns nothing");
+    assert_eq!(
+        again,
+        DeleteOutcome::VersionNotFound,
+        "removing a missing version reports it and removes nothing"
+    );
+    assert!(
+        store
+            .get_object(&owner, &member, None)
+            .await
+            .expect("get")
+            .is_none(),
+        "removing the only version removes the key"
+    );
+    store
+        .delete_bucket(&owner)
+        .await
+        .expect("no version remains, so the bucket can go");
 }
 
 async fn listing_is_ordered_filtered_and_paginated<S: MetadataStore>(store: &S) {
@@ -364,4 +393,350 @@ async fn listing_scopes_by_bucket<S: MetadataStore>(store: &S) {
         ["x", "y"],
         "listing returns one bucket, in key order"
     );
+}
+
+/// Reads one version, panicking when it is absent.
+async fn version_of<S: MetadataStore>(
+    store: &S,
+    owner: &BucketName,
+    member: &ObjectKey,
+    version: Option<&VersionId>,
+) -> ObjectMeta {
+    store
+        .get_object(owner, member, version)
+        .await
+        .expect("get")
+        .expect("version exists")
+}
+
+async fn every_put_creates_a_new_version<S: MetadataStore>(store: &S) {
+    let owner = bucket("contract-versions");
+    let member = key("notes.txt");
+    store.create_bucket(&owner).await.expect("create");
+    let written: Vec<NewObject> = (0..3).map(|_| object_meta(&owner, &member)).collect();
+    let mut versions = Vec::new();
+    for object in &written {
+        versions.push(store.put_object(object).await.expect("put"));
+    }
+
+    assert!(
+        versions[0] != versions[1] && versions[1] != versions[2] && versions[0] != versions[2],
+        "every put mints its own version id: {versions:?}"
+    );
+    assert!(
+        versions.windows(2).all(|pair| pair[0] < pair[1]),
+        "later versions sort after earlier ones"
+    );
+    assert_eq!(
+        version_of(store, &owner, &member, None).await,
+        written[2].clone().into_version(versions[2].clone()),
+        "a plain read resolves to the newest version"
+    );
+    for (object, version) in written.iter().zip(&versions) {
+        assert_eq!(
+            version_of(store, &owner, &member, Some(version)).await,
+            object.clone().into_version(version.clone()),
+            "every earlier version stays readable, unchanged"
+        );
+    }
+}
+
+async fn deleting_without_a_version_creates_a_marker<S: MetadataStore>(store: &S) {
+    let owner = bucket("contract-marker");
+    let member = key("draft.md");
+    store.create_bucket(&owner).await.expect("create");
+    let object = object_meta(&owner, &member);
+    let data = store.put_object(&object).await.expect("put");
+
+    let outcome = store
+        .delete_object(&owner, &member, None)
+        .await
+        .expect("delete");
+
+    let DeleteOutcome::MarkerCreated(marker) = outcome else {
+        panic!("a delete without a version creates a marker, got {outcome:?}");
+    };
+    assert_ne!(marker, data, "the marker is a version of its own");
+    let current = version_of(store, &owner, &member, None).await;
+    assert!(current.is_delete_marker, "the marker is now current");
+    assert_eq!(current.version_id, marker);
+    assert_eq!(current.blob, None, "a marker owns no blob");
+    assert_eq!(
+        version_of(store, &owner, &member, Some(&marker)).await,
+        current
+    );
+    assert_eq!(
+        version_of(store, &owner, &member, Some(&data)).await,
+        object.into_version(data),
+        "the data behind the marker is still readable by version"
+    );
+    let listed = store
+        .list_objects(ListQuery {
+            bucket: &owner,
+            prefix: "",
+            start_after: None,
+            limit: 10,
+        })
+        .await
+        .expect("list");
+    assert!(listed.objects.is_empty(), "listing hides a marked key");
+    assert!(listed.next_after.is_none());
+    assert!(
+        matches!(
+            store.delete_bucket(&owner).await,
+            Err(Error::BucketNotEmpty(_))
+        ),
+        "versions behind a marker keep the bucket non-empty"
+    );
+}
+
+async fn removing_current_versions_restores_the_previous_ones<S: MetadataStore>(store: &S) {
+    let owner = bucket("contract-restore");
+    let member = key("state.json");
+    store.create_bucket(&owner).await.expect("create");
+    let first = store
+        .put_object(&object_meta(&owner, &member))
+        .await
+        .expect("put first");
+    let second = store
+        .put_object(&object_meta(&owner, &member))
+        .await
+        .expect("put second");
+    let DeleteOutcome::MarkerCreated(marker) = store
+        .delete_object(&owner, &member, None)
+        .await
+        .expect("mark")
+    else {
+        panic!("expected a marker");
+    };
+
+    let unmarked = store
+        .delete_object(&owner, &member, Some(&marker))
+        .await
+        .expect("remove marker");
+    let DeleteOutcome::VersionRemoved(removed_marker) = unmarked else {
+        panic!("removing the marker removes a version, got {unmarked:?}");
+    };
+    assert!(removed_marker.is_delete_marker);
+    assert_eq!(removed_marker.blob, None, "there is no blob to clean up");
+    assert_eq!(
+        version_of(store, &owner, &member, None).await.version_id,
+        second,
+        "removing the marker restores the newest data version"
+    );
+
+    store
+        .delete_object(&owner, &member, Some(&second))
+        .await
+        .expect("remove second");
+    assert_eq!(
+        version_of(store, &owner, &member, None).await.version_id,
+        first,
+        "removing the current version falls back to the previous one"
+    );
+
+    store
+        .delete_object(&owner, &member, Some(&first))
+        .await
+        .expect("remove first");
+    assert!(
+        store
+            .get_object(&owner, &member, None)
+            .await
+            .expect("get")
+            .is_none(),
+        "with no version left the key is gone"
+    );
+    store
+        .delete_bucket(&owner)
+        .await
+        .expect("an emptied bucket can be deleted");
+}
+
+async fn removing_an_old_version_keeps_the_current_one<S: MetadataStore>(store: &S) {
+    let owner = bucket("contract-prune");
+    let member = key("log");
+    store.create_bucket(&owner).await.expect("create");
+    let old = store
+        .put_object(&object_meta(&owner, &member))
+        .await
+        .expect("put old");
+    let new = store
+        .put_object(&object_meta(&owner, &member))
+        .await
+        .expect("put new");
+
+    store
+        .delete_object(&owner, &member, Some(&old))
+        .await
+        .expect("remove old");
+
+    assert_eq!(
+        version_of(store, &owner, &member, None).await.version_id,
+        new
+    );
+    assert!(
+        store
+            .get_object(&owner, &member, Some(&old))
+            .await
+            .expect("get")
+            .is_none(),
+        "exactly the named version is gone"
+    );
+}
+
+async fn unknown_versions_are_absent_and_change_nothing<S: MetadataStore>(store: &S) {
+    let owner = bucket("contract-unknown");
+    let member = key("kept");
+    store.create_bucket(&owner).await.expect("create");
+    let kept = store
+        .put_object(&object_meta(&owner, &member))
+        .await
+        .expect("put");
+    let unknown = VersionId::generate();
+
+    let read = store
+        .get_object(&owner, &member, Some(&unknown))
+        .await
+        .expect("get");
+    let other_key = store
+        .get_object(&owner, &key("other"), Some(&kept))
+        .await
+        .expect("get other key");
+    let deleted = store
+        .delete_object(&owner, &member, Some(&unknown))
+        .await
+        .expect("delete");
+
+    assert!(read.is_none(), "an unknown version is not found");
+    assert!(
+        other_key.is_none(),
+        "a version id belongs to its key, not to the bucket"
+    );
+    assert_eq!(deleted, DeleteOutcome::VersionNotFound);
+    assert_eq!(
+        version_of(store, &owner, &member, None).await.version_id,
+        kept,
+        "the existing version is untouched"
+    );
+}
+
+async fn deleting_in_a_missing_bucket_is_refused<S: MetadataStore>(store: &S) {
+    let ghost = bucket("contract-ghost-delete");
+    let member = key("anything");
+
+    let marker = store.delete_object(&ghost, &member, None).await;
+    let named = store
+        .delete_object(&ghost, &member, Some(&VersionId::generate()))
+        .await;
+
+    assert!(matches!(marker, Err(Error::NoSuchBucket(_))), "{marker:?}");
+    assert!(matches!(named, Err(Error::NoSuchBucket(_))), "{named:?}");
+    assert!(
+        store
+            .get_object(&ghost, &member, None)
+            .await
+            .expect("get")
+            .is_none(),
+        "no marker was created"
+    );
+}
+
+async fn a_bucket_holding_only_a_marker_cannot_be_deleted<S: MetadataStore>(store: &S) {
+    let owner = bucket("contract-only-marker");
+    let member = key("gone");
+    store.create_bucket(&owner).await.expect("create");
+    let data = store
+        .put_object(&object_meta(&owner, &member))
+        .await
+        .expect("put");
+    let DeleteOutcome::MarkerCreated(marker) = store
+        .delete_object(&owner, &member, None)
+        .await
+        .expect("mark")
+    else {
+        panic!("expected a marker");
+    };
+    store
+        .delete_object(&owner, &member, Some(&data))
+        .await
+        .expect("remove data");
+
+    let refused = store.delete_bucket(&owner).await;
+
+    assert!(
+        matches!(refused, Err(Error::BucketNotEmpty(_))),
+        "a lone delete marker keeps the bucket: {refused:?}"
+    );
+    store
+        .delete_object(&owner, &member, Some(&marker))
+        .await
+        .expect("remove marker");
+    store
+        .delete_bucket(&owner)
+        .await
+        .expect("nothing remains, so the bucket can go");
+}
+
+async fn listing_skips_delete_markers_without_false_truncation<S: MetadataStore>(store: &S) {
+    let owner = bucket("contract-list-markers");
+    store.create_bucket(&owner).await.expect("create");
+    for name in ["a", "b", "c", "d"] {
+        store
+            .put_object(&object_meta(&owner, &key(name)))
+            .await
+            .expect("put");
+    }
+    // A second version of `a` must still list once.
+    store
+        .put_object(&object_meta(&owner, &key("a")))
+        .await
+        .expect("overwrite");
+    for name in ["b", "d"] {
+        store
+            .delete_object(&owner, &key(name), None)
+            .await
+            .expect("mark");
+    }
+
+    let whole = store
+        .list_objects(ListQuery {
+            bucket: &owner,
+            prefix: "",
+            start_after: None,
+            limit: 2,
+        })
+        .await
+        .expect("list");
+    let first = store
+        .list_objects(ListQuery {
+            bucket: &owner,
+            prefix: "",
+            start_after: None,
+            limit: 1,
+        })
+        .await
+        .expect("first page");
+    let second = store
+        .list_objects(ListQuery {
+            bucket: &owner,
+            prefix: "",
+            start_after: first.next_after.as_ref(),
+            limit: 1,
+        })
+        .await
+        .expect("second page");
+
+    assert_eq!(names(&whole), ["a", "c"], "one entry per live key");
+    assert!(
+        whole.next_after.is_none(),
+        "a trailing marker is not another page"
+    );
+    assert_eq!(names(&first), ["a"]);
+    assert_eq!(
+        first.next_after.as_ref().map(ToString::to_string),
+        Some("a".into())
+    );
+    assert_eq!(names(&second), ["c"], "the cursor skips the marked key");
+    assert!(second.next_after.is_none());
 }
