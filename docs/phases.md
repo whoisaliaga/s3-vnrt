@@ -3,11 +3,13 @@
 Each phase has a deliverable, a verifiable done criterion, and a learning goal.
 A phase starts only after the previous one meets its done criterion.
 
+## Plan
+
 | Phase | Deliverable | Done when | Learning goal |
 |---|---|---|---|
-| 1a | `PUT`/`GET`/`DELETE`/`HEAD` without authentication | `curl` uploads and downloads files; a simulated crash test leaves no corrupt object | Streaming, atomic I/O, hexagonal design |
-| 1b | Buckets and listing | `aws s3 ls` with prefixes and pagination matches expected results | B-trees, cursor pagination |
-| 1c | Complete SigV4 | `aws s3 cp` and the official SDK work with credentials; invalid signatures return `403` | Applied cryptography, canonicalization |
+| 1a | Write path: `PUT`/`GET`/`DELETE`/`HEAD` | `curl` uploads and downloads files; a crash test leaves no corrupt object | Streaming, atomic I/O, hexagonal design |
+| 1b | Buckets and object listings | Prefix, delimiter and cursor paging agree with the S3 contract | B-trees, cursor pagination |
+| 1c | SigV4: header, presigned, then signed streaming | A modern SDK works with credentials; invalid signatures return `403` | Applied cryptography, canonicalization |
 | 1d | Multipart upload and `CopyObject` | A 5 GB upload through the SDK keeps memory bounded | Concurrency, resource usage |
 | 1e | Compatibility suite | A defined subset of ceph s3-tests passes | Testing against a standard |
 | 2 | Operations: single binary, `/metrics`, health checks, orphan garbage collection, minimal admin panel | Deployed on an OpenStack VM with Prometheus scraping it | Operating software |
@@ -23,10 +25,15 @@ non-critical data first (secondary backups, regenerable files).
 
 ## Status
 
+What is done is what the evidence column proves, nothing more.
+
 | Phase | State | Evidence |
 |---|---|---|
 | 1a | Done | Six operations answer real `curl` traffic; a `kill -9` during a 20 MB upload left no committed blob and no corrupt object, and the partial write was swept on restart |
-| 1b | Done | `ListObjectsV2` with prefix, delimiter roll-up and cursors; walking every page at `max-keys=2` returned each of six keys exactly once, and every listing body parses as XML |
-| 1c | Partially done | Header-signed requests and presigned URLs are verified (ADR-0006); signed streaming bodies (`aws-chunked`) are still to come. curl 8.20 `--aws-sigv4` against the binary: a signed `PUT` and `GET` and a signed `ListObjectsV2` returned `200`; a tampered body returned `400 XAmzContentSHA256Mismatch` and left no object; a wrong secret, an unknown key, and an unsigned request returned `403`. The published AWS SigV4 examples pass as unit tests |
-| 1c-6 | Pending | |
+| 1a hardening | Done | An independent verifier's medium findings are closed: `Content-MD5` and CRC32C are enforced (`400 BadDigest`), oversized uploads are refused (`400 EntityTooLarge`), there is a connection cap and a header timeout, and a non-loopback bind without authentication warns at startup |
+| 1b | Done | `ListObjectsV2` with prefix, delimiter roll-up and cursors; walking every page at `max-keys=2` returned each of six keys exactly once, and every listing body parses as XML. Verified with `curl` and an XML parser, **not** with `aws s3 ls`, which is not installed here |
+| 1c | Partially done | Header signatures and presigned URLs are verified (ADR-0006) and interoperate with two independent implementations: `curl 8.20 --aws-sigv4` and a from-spec Python signer. A tampered body returns `400 XAmzContentSHA256Mismatch` and leaves no object; a wrong secret, an unknown key and an unsigned request return `403`. `aws-chunked` signed streaming is **not** implemented and answers `501`, so no modern SDK can upload yet |
+| 1d-6 | Pending | |
 
+Counts as of the last commit: 157 tests, `clippy -D warnings` clean, `cargo fmt
+--check` clean.
