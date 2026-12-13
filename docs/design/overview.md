@@ -115,16 +115,18 @@ Benefits:
    path, and calls `fsync` on the parent directory.
 5. The digests are checked against `Content-MD5`, `x-amz-checksum-crc32c` and
    `x-amz-content-sha256`. A mismatch deletes the fresh blob and refuses the write.
-6. `MetadataStore` points `bucket/key` at the new blob in one transaction.
-7. Only then does the service respond `200 OK`.
+6. `MetadataStore` records a new version of `bucket/key` pointing at the new blob and
+   makes it current, in one transaction (ADR-0008). Earlier versions are untouched.
+7. Only then does the service respond `200 OK`, naming the version in
+   `x-amz-version-id`.
 
 Data is written before metadata (ADR-0003). A crash between steps 4 and 6 leaves an
 orphan blob, which garbage collection removes. The reverse order would leave metadata
 pointing at a missing file, which is corruption. Garbage is always preferred over
 corruption.
 
-Steps 3 and 5 are why a rejected upload costs no metadata write and no surviving
-blob, while an existing object under the same key stays untouched.
+Steps 3 and 5 are why a rejected upload costs no metadata write, no version and no
+surviving blob, while every existing version under the same key stays untouched.
 
 ## 7. Modules
 
@@ -133,7 +135,7 @@ Cargo workspace:
 | Crate | Responsibility | Depends on |
 |---|---|---|
 | `vnrt-core` | Domain types, rules, digest pass, storage ports | nothing in the project |
-| `vnrt-meta` | `MetadataStore` on redb: ordered `(bucket, key)` index | core |
+| `vnrt-meta` | `MetadataStore` on redb: ordered version history and current-version index | core |
 | `vnrt-blob` | `BlobStore` on the filesystem: sharded, durable, atomic | core |
 | `vnrt-s3` | Protocol: errors and XML, `Range` parsing, listing parameters, checksum headers | core |
 | `vnrt-auth` | SigV4: canonical request, signing key, header and presigned verification | core (crypto only) |
@@ -155,6 +157,7 @@ Seven crates is the ceiling for phase 1. Later phases add `vnrt-tenant`, `vnrt-a
 | SigV4 algorithm | `crates/vnrt-auth/src/{canonical,crypto,verify,sign}.rs` |
 | Error codes and XML | `crates/vnrt-s3/src/error.rs`, `xml.rs` |
 | Listing XML and cursors | `crates/vnrt-s3/src/list.rs` |
+| `versionId` parsing, versioning headers | `crates/vnrt-s3/src/version.rs` |
 | Durable blob writes | `crates/vnrt-blob/src/lib.rs` |
 | Ordered metadata index | `crates/vnrt-meta/src/lib.rs` |
 | Ports and value types | `crates/vnrt-core/src/{store,model,digest}.rs` |
@@ -164,15 +167,63 @@ Seven crates is the ceiling for phase 1. Later phases add `vnrt-tenant`, `vnrt-a
 ### Metadata tables (redb)
 
 ```
-buckets:       name -> { created_at, owner, versioning, ... }
-objects:       (bucket, key) -> { version_id, size, etag, content_type,
-                                  user_metadata, checksum, blob_id, modified_at }
-uploads:       upload_id -> { bucket, key, initiated_at, metadata }
-upload_parts:  (upload_id, part_number) -> { size, etag, blob_id }
+buckets:       name -> { name, created_at }
+objects:       (bucket, key, version_id) -> { bucket, key, version_id, is_delete_marker,
+                                              size, etag, content_type, user_metadata,
+                                              checksum, blob_id?, modified_at }
+current:       (bucket, key) -> version_id
+uploads:       upload_id -> { bucket, key, initiated_at, metadata }        (phase 1d)
+upload_parts:  (upload_id, part_number) -> { size, etag, blob_id }        (phase 1d)
 ```
 
-The ordered `(bucket, key)` key makes `ListObjectsV2` with a prefix a range scan on
-the B-tree.
+### Object model (ADR-0008)
+
+Every bucket is versioned; there is no unversioned mode. An object is the history of
+its versions, kept in `objects`, plus the pointer in `current` that a read without
+`?versionId=` resolves to.
+
+- **A `PUT` adds a version.** The metadata store mints its id, inserts the record into
+  `objects` and repoints `current`, both in one transaction, so `current` never names a
+  version that does not exist. No record is ever overwritten.
+- **Version ids** are opaque to clients and minted only by the server: 24 lowercase
+  hexadecimal characters, the first 16 the microseconds since the Unix epoch (strictly
+  increasing within the process), the last 8 random. Minted ids therefore sort by age,
+  byte-wise.
+- **A `DELETE` without `?versionId=` adds a delete marker**: a version with
+  `is_delete_marker: true`, no blob, size 0. It becomes current, so a plain read
+  answers `404` with `x-amz-delete-marker: true`, while every earlier version still
+  reads through `?versionId=`.
+- **A `DELETE` with `?versionId=` removes exactly that version.** If it was current,
+  the newest remaining version becomes current, or the key disappears when none
+  remains. Only after that transaction commits is the version's blob deleted, so a
+  crash leaves an orphan blob, never a version without bytes (ADR-0003). This is the
+  only API path that deletes bytes.
+- **Listing** scans `current`, which is ordered by `(bucket, key)`, so
+  `ListObjectsV2` with a prefix is still one range scan, one entry per key. Keys whose
+  current version is a delete marker are skipped. `ListObjectVersions` is not
+  implemented and answers `501`.
+- **A bucket is empty only when `objects` holds no row for it**, delete markers
+  included; until then deleting it is `409 BucketNotEmpty`.
+
+#### Migration of databases written before versioning
+
+Before ADR-0008, `objects` was keyed `(bucket, key)` and its records carried no
+version fields. Opening such a database migrates it once, deterministically, in a
+single redb transaction:
+
+1. The old table is recognised by its key type and renamed aside.
+2. Every row becomes the version with the reserved id **`null`** of its key, with
+   `is_delete_marker: false` and every other field unchanged, and `current` points the
+   key at `null`.
+3. The old table is dropped and the transaction commits.
+
+A crash before the commit leaves the old database exactly as it was, and the next
+start retries. Rows are copied one at a time, so memory stays bounded however large
+the database is. `null` is the oldest possible version: later writes stack on top of
+it, and removing them brings it back. It is served as `x-amz-version-id: null` and
+reads back with `?versionId=null`, as S3 reports objects stored before versioning
+was enabled. Byte-wise `null` sorts after every minted id, so the code that picks the
+newest remaining version treats it explicitly as the oldest.
 
 ### On-disk layout
 
@@ -198,9 +249,12 @@ crash can leave an orphan blob but never an object pointing at missing bytes.
   terminates TLS. Anything on the network path before that proxy can read credentials.
 - **No authorization.** A valid signature proves who signed, not what they may touch:
   any configured credential reaches every bucket. Isolation is phase 3.
-- **Orphan blobs (open).** Overwrites and failed metadata writes leave blobs with no
-  metadata. They are reclaimed by the garbage collector, which is phase 2, so until
-  then they occupy disk that the API cannot free.
+- **Orphan blobs (open).** Failed metadata writes, and a crash between removing a
+  named version and deleting its blob, leave blobs with no metadata. They are
+  reclaimed by the garbage collector, which is phase 2.
+- **Disk grows with every write (open).** Versioning keeps every overwritten and
+  deleted version (ADR-0008). The only way to free their space today is a `DELETE`
+  of each named version; lifecycle rules are phase 4.
 - **HEAD reads metadata only**, so a blob removed outside the API keeps answering
   `200` on `HEAD` while `GET` returns `500`. Reading the blob on every `HEAD` would
   cost an open per request; phase 2 observability catches the inconsistency instead.
@@ -209,7 +263,7 @@ crash can leave an orphan blob but never an object pointing at missing bytes.
 
 ## 10. Verification status
 
-The behaviour described here is backed by 157 automated tests, `clippy -D warnings`,
+The behaviour described here is backed by 173 automated tests, `clippy -D warnings`,
 and two independent SigV4 implementations (`curl --aws-sigv4` and a from-spec Python
 signer) accepting this server's responses. Claims in this document without that kind
 of evidence are marked as gaps above.

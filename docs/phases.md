@@ -33,7 +33,8 @@ What is done is what the evidence column proves, nothing more.
 | 1a hardening | Done | An independent verifier's medium findings are closed: `Content-MD5` and CRC32C are enforced (`400 BadDigest`), oversized uploads are refused (`400 EntityTooLarge`), there is a connection cap and a header timeout, and a non-loopback bind without authentication warns at startup |
 | 1b | Done | `ListObjectsV2` with prefix, delimiter roll-up and cursors; walking every page at `max-keys=2` returned each of six keys exactly once, and every listing body parses as XML. Verified with `curl` and an XML parser, **not** with `aws s3 ls`, which is not installed here |
 | 1c | Partially done | Header signatures and presigned URLs are verified (ADR-0006) and interoperate with two independent implementations: `curl 8.20 --aws-sigv4` and a from-spec Python signer. A tampered body returns `400 XAmzContentSHA256Mismatch` and leaves no object; a wrong secret, an unknown key and an unsigned request return `403`. `aws-chunked` signed streaming is **not** implemented and answers `501`, so no modern SDK can upload yet |
+| Versioning (ADR-0008) | Done | Every `PUT` adds a version, a plain `DELETE` adds a delete marker, and `?versionId=` reads or removes one version. Checked with `curl` against the built binary: three `PUT`s of one key gave three distinct ids, each body read back by id, a delete answered `404` with `x-amz-delete-marker: true` while the last body still read by id, and the bucket refused deletion with `409`. A database written by the previous binary still served its object, as version `null`, after the upgrade. `ListObjectVersions` answers `501` |
 | 1d-6 | Pending | |
 
-Counts as of the last commit: 157 tests, `clippy -D warnings` clean, `cargo fmt
+Counts as of the versioning change: 173 tests, `clippy -D warnings` clean, `cargo fmt
 --check` clean.
