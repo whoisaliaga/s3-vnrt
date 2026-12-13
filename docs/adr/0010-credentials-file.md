@@ -1,7 +1,11 @@
 # ADR-0010: Credentials in a hashed file, reloaded on SIGHUP
 
-Status: Accepted (2026-12-12). Chosen by the project owner over a database-backed key
-store, OpenStack Keystone federation, and an external secret manager.
+Status: Superseded by [ADR-0011](0011-credentials-encrypted-at-rest.md).
+
+Superseded because storing an argon2id hash cannot work: SigV4 derives its signature
+key from the raw secret, so the server must hold the secret, not a digest of it. The
+file-based decision itself stands; only the mechanism changed. Read ADR-0010 for the
+options considered and ADR-0011 for what is implemented.
 
 ## Context
 

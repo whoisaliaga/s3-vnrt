@@ -30,7 +30,8 @@ that appears in the design but not in the API reference is a plan, not behaviour
 | [0007](adr/0007-listing-cursors.md) | Listing cursors and delimiter roll-up | Accepted |
 | [0008](adr/0008-versioning-by-default.md) | Versioning enabled by default | Accepted |
 | [0009](adr/0009-tls-terminated-by-proxy.md) | TLS terminated by a proxy in front | Accepted |
-| [0010](adr/0010-credentials-file.md) | Credentials in a hashed file, reloaded on SIGHUP | Accepted |
+| [0010](adr/0010-credentials-file.md) | Credentials in a file, reloaded on SIGHUP | Superseded by 0011 |
+| [0011](adr/0011-credentials-encrypted-at-rest.md) | Credentials encrypted at rest, not hashed | Accepted |
 
 ## Task records
 

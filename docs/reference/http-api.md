@@ -150,7 +150,11 @@ A size over the limit is rejected while streaming, so a chunked upload without
 ```text
 --listen 127.0.0.1:9000          data plane address
 --data-dir ./data                blobs/, tmp/ and meta.redb live here
---access-key ID / --secret-key S repeatable pairs (or VNRT_ACCESS_KEY / VNRT_SECRET_KEY)
+--credentials-file PATH          encrypted credentials file (ADR-0011); reloaded on SIGHUP
+--master-key-file /etc/vnrt/master.key
+                                 key that decrypts it (or VNRT_MASTER_KEY_FILE)
+--access-key ID / --secret-key S repeatable pairs (or VNRT_ACCESS_KEY / VNRT_SECRET_KEY),
+                                 local experiments only; warns on every start
 --region us-east-1               region the credential scope must name
 --allow-anonymous                serve unauthenticated; warns on every start
 --allow-unsigned-payload         accept a missing x-amz-content-sha256; warns on every start
@@ -159,6 +163,49 @@ A size over the limit is rejected while streaming, so a chunked upload without
 ```
 
 Without credentials the binary refuses to start unless `--allow-anonymous` is passed.
+
+## Credentials file
+
+```toml
+version = 1
+
+[[key]]
+access_key = "vnrt-ops"
+owner      = "platform team"
+secret     = "enc:v1:<nonce>:<ciphertext>"
+```
+
+- `secret` is XChaCha20-Poly1305 under the master key, with a random 24-byte nonce
+  per entry and the access key as additional authenticated data; nonce and
+  ciphertext are base64url without padding. An entry moved under another access
+  key does not decrypt.
+- The master key file holds exactly 32 raw bytes or 64 hexadecimal characters
+  (one trailing newline is tolerated); anything else is a startup error that says
+  which.
+- Both files must be regular files with mode `0600`. Otherwise the server refuses
+  to start, naming the file and the mode it found.
+- Every entry is decrypted at start. A wrong master key, an entry that does not
+  decrypt, or a file without entries stops the start: there is no partial set.
+- `SIGHUP` re-reads both files and re-decrypts every entry. The new set replaces
+  the old one atomically; on any error the previous set stays in force and the
+  error is logged.
+- An access key with several entries accepts each of their secrets: that is a
+  rotation in progress, which ends when the old entry is removed and the server
+  reloads.
+
+`vnrt-admin` manages the file and ships with the server:
+
+```text
+vnrt-admin key create --credentials PATH --master-key PATH --access-key ID --owner TEXT
+vnrt-admin key rotate --credentials PATH --master-key PATH --access-key ID
+vnrt-admin key list   --credentials PATH
+```
+
+`create` and `rotate` print the new secret once on stdout and write only its
+ciphertext, appending an entry and replacing the file atomically with mode `0600`;
+`create` creates the file if needed. `list` prints `access_key<TAB>owner`, one line
+per entry, never a secret. No secret, nonce or ciphertext appears in a log line or
+an error message.
 
 ## On-disk layout
 

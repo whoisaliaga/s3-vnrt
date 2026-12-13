@@ -6,8 +6,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# Crypto crates only: this adapter must not know about HTTP, storage, or the S3
-# protocol types (ADR-0001).
+# Crypto crates, plus the parser of the credentials file (ADR-0011): this adapter
+# must not know about HTTP, storage, or the S3 protocol types (ADR-0001).
 [dependencies]
+base64.workspace = true
+chacha20poly1305.workspace = true
+serde.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

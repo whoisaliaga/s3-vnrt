@@ -4,6 +4,14 @@
 //! This crate is the only place that knows which concrete adapters exist;
 //! everything else depends on the traits (ADR-0001). The wiring lives in this
 //! library so tests can build exactly the application the binary runs.
+//!
+//! Credentials come from an encrypted credentials file (ADR-0011, see
+//! [`credentials`]), reloaded on `SIGHUP`; `--access-key`/`--secret-key` remain
+//! for local experiments. [`admin`] is the `vnrt-admin` tool that manages the
+//! file.
+
+pub mod admin;
+pub mod credentials;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -18,6 +26,8 @@ use vnrt_auth::{SecretKey, Verifier};
 use vnrt_blob::LocalBlobs;
 use vnrt_http::{App, Authentication, Limits};
 use vnrt_meta::RedbMetadata;
+
+pub use credentials::{CredentialSource, DEFAULT_MASTER_KEY_FILE, RELOAD_FAILED};
 
 /// Name of the metadata database inside the data directory.
 pub const METADATA_FILE: &str = "meta.redb";
@@ -38,10 +48,16 @@ pub const UNSIGNED_PAYLOAD_WARNING: &str = "--allow-unsigned-payload is set: req
      bodies without x-amz-content-sha256 are not covered by their signature, so anyone on \
      the network path can rewrite them";
 
+/// Warning logged on every start with `--access-key`/`--secret-key`.
+pub const STATIC_KEYS_WARNING: &str = "--access-key/--secret-key are set: keys passed \
+     on the command line or in the environment are only for local experiments; use \
+     --credentials-file for a real deployment";
+
 /// Why the server refuses to start without credentials.
-pub const NO_CREDENTIALS: &str = "no credentials configured: pass --access-key and \
-     --secret-key (or set VNRT_ACCESS_KEY and VNRT_SECRET_KEY), or pass \
-     --allow-anonymous to run without authentication";
+pub const NO_CREDENTIALS: &str = "no credentials configured: pass --credentials-file \
+     (managed with vnrt-admin), or --access-key and --secret-key (or VNRT_ACCESS_KEY and \
+     VNRT_SECRET_KEY) for local experiments, or pass --allow-anonymous to run without \
+     authentication";
 
 /// Default region of credential scopes.
 pub const DEFAULT_REGION: &str = "us-east-1";
@@ -53,8 +69,12 @@ pub const DEFAULT_REGION: &str = "us-east-1";
     version,
     about = "S3-compatible object storage",
     after_help = "Every request must carry a SigV4 signature (Authorization header or \
-                  presigned URL) made with one of the configured --access-key/--secret-key \
-                  pairs; without credentials the server refuses to start. With \
+                  presigned URL) made with one of the configured keys; without credentials \
+                  the server refuses to start. Keys come from --credentials-file, whose \
+                  entries are encrypted with the key in --master-key-file; both files must \
+                  have mode 0600, and SIGHUP reloads them, keeping the previous keys if \
+                  the reload fails. --access-key/--secret-key are only for local \
+                  experiments. With \
                   --allow-anonymous, requests are not authenticated: every client that can \
                   reach the listen address can read, write, and delete all data, and the \
                   server warns about it at every start."
@@ -77,8 +97,24 @@ pub struct Config {
     #[arg(long, default_value_t = default_max_connections())]
     pub max_connections: NonZeroUsize,
 
-    /// Access key ID clients sign with. Repeat it to configure several keys; each
-    /// pairs with the --secret-key in the same position.
+    /// Credentials file (ADR-0011): one [[key]] per access key, encrypted with the
+    /// master key. Must have mode 0600. Reloaded on SIGHUP.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["access_keys", "secret_keys"])]
+    pub credentials_file: Option<PathBuf>,
+
+    /// File holding the 32-byte master key that decrypts --credentials-file: 32
+    /// raw bytes or 64 hexadecimal characters. Must have mode 0600.
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "VNRT_MASTER_KEY_FILE",
+        default_value = DEFAULT_MASTER_KEY_FILE
+    )]
+    pub master_key_file: PathBuf,
+
+    /// Access key ID clients sign with, for local experiments (prefer
+    /// --credentials-file). Repeat it to configure several keys; each pairs with
+    /// the --secret-key in the same position.
     #[arg(long = "access-key", value_name = "ID", env = "VNRT_ACCESS_KEY")]
     pub access_keys: Vec<String>,
 
@@ -97,7 +133,7 @@ pub struct Config {
 
     /// Serve every request without authentication. Only for local experiments:
     /// the server warns about it at every start.
-    #[arg(long, conflicts_with_all = ["access_keys", "secret_keys"])]
+    #[arg(long, conflicts_with_all = ["access_keys", "secret_keys", "credentials_file"])]
     pub allow_anonymous: bool,
 
     /// Accept header-signed requests that omit x-amz-content-sha256, treating
@@ -120,14 +156,39 @@ impl Config {
     /// The authentication mode this configuration asks for.
     ///
     /// Fails without credentials unless `--allow-anonymous` is set, and on
-    /// unpaired, empty, or duplicate keys or an empty region.
+    /// unpaired, empty, or duplicate keys or an empty region. With
+    /// `--credentials-file`, it loads the file and fails closed on any problem
+    /// with it or with the master key.
     pub fn authentication(&self) -> anyhow::Result<Authentication> {
+        self.authentication_and_source()
+            .map(|(authentication, _)| authentication)
+    }
+
+    /// [`Config::authentication`], plus the credential source to reload on
+    /// `SIGHUP` when the keys come from `--credentials-file`.
+    pub fn authentication_and_source(
+        &self,
+    ) -> anyhow::Result<(Authentication, Option<CredentialSource>)> {
         if self.allow_anonymous {
             anyhow::ensure!(
-                self.access_keys.is_empty() && self.secret_keys.is_empty(),
+                self.access_keys.is_empty()
+                    && self.secret_keys.is_empty()
+                    && self.credentials_file.is_none(),
                 "--allow-anonymous cannot be combined with credentials"
             );
-            return Ok(Authentication::Anonymous);
+            return Ok((Authentication::Anonymous, None));
+        }
+        if let Some(credentials_file) = &self.credentials_file {
+            anyhow::ensure!(
+                self.access_keys.is_empty() && self.secret_keys.is_empty(),
+                "--credentials-file cannot be combined with --access-key/--secret-key"
+            );
+            anyhow::ensure!(!self.region.is_empty(), "--region must not be empty");
+            let source = CredentialSource::open(credentials_file, &self.master_key_file)?;
+            let verifier = Verifier::new(self.region.clone())
+                .allow_unsigned_payload(self.allow_unsigned_payload)
+                .with_credentials(source.shared().clone());
+            return Ok((Authentication::sigv4(verifier), Some(source)));
         }
         anyhow::ensure!(
             !(self.access_keys.is_empty() && self.secret_keys.is_empty()),
@@ -160,7 +221,7 @@ impl Config {
             );
             verifier = verifier.with_key(access_key.clone(), secret.clone());
         }
-        Ok(Authentication::sigv4(verifier))
+        Ok((Authentication::sigv4(verifier), None))
     }
 }
 
@@ -193,9 +254,11 @@ pub async fn build_app(data_dir: &Path) -> anyhow::Result<App> {
 /// Runs the server until `Ctrl-C`.
 ///
 /// The authentication configuration is checked first, so a server without
-/// credentials refuses to start before it touches the data directory.
+/// credentials, or with credentials it cannot load, refuses to start before it
+/// touches the data directory. With `--credentials-file`, `SIGHUP` reloads the
+/// credentials through [`CredentialSource::reload_and_log`].
 pub async fn run(config: Config) -> anyhow::Result<()> {
-    let authentication = config.authentication()?;
+    let (authentication, source) = config.authentication_and_source()?;
     let limits = config.limits();
     let app = build_app(&config.data_dir)
         .await?
@@ -225,10 +288,29 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 allow_unsigned_payload = verifier.allows_unsigned_payload(),
                 "SigV4 authentication enabled"
             );
+            match &source {
+                Some(source) => tracing::info!(
+                    credentials_file = %source.credentials_file().display(),
+                    "credentials loaded; SIGHUP reloads them"
+                ),
+                None => tracing::warn!("{STATIC_KEYS_WARNING}"),
+            }
             if verifier.allows_unsigned_payload() {
                 tracing::warn!("{UNSIGNED_PAYLOAD_WARNING}");
             }
         }
+    }
+
+    if let Some(source) = source {
+        let mut hangups = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .context("installing the SIGHUP handler")?;
+        tokio::spawn(async move {
+            while hangups.recv().await.is_some() {
+                let source = source.clone();
+                // The files are small, but reading them is still blocking I/O.
+                let _ = tokio::task::spawn_blocking(move || source.reload_and_log()).await;
+            }
+        });
     }
 
     tokio::select! {

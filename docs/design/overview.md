@@ -47,7 +47,7 @@ is documented operation by operation in
 | Consistency | A read after a write returns the latest write | Transactional metadata |
 | Bounded memory | Uploading 5 GB does not use 5 GB of RAM | End-to-end streaming, never buffer whole bodies |
 | Compatibility | Works with `aws s3`, the official SDK, and rclone | Tests run against real clients |
-| Security | No request without a valid signature reaches data | Authentication is a mandatory layer: SigV4 is verified before routing and before the body is read; the server refuses to start without credentials, and anonymous access needs an explicit, logged `--allow-anonymous` (ADR-0006) |
+| Security | No request without a valid signature reaches data | Authentication is a mandatory layer: SigV4 is verified before routing and before the body is read; the server refuses to start without credentials, and anonymous access needs an explicit, logged `--allow-anonymous` (ADR-0006). Secrets are encrypted at rest under a separate master key, both files `0600`, reloaded atomically on `SIGHUP` (ADR-0011) |
 | Observability | Operators know what happens without logging into the VM | Structured logs and metrics from day one |
 
 ## 4. Constraints

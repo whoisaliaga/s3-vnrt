@@ -1,10 +1,10 @@
 //! Verification of header-signed and presigned requests.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use crate::canonical::{ALGORITHM, RequestHead, TERMINATOR, canonical_request, string_to_sign};
+use crate::credentials::{CredentialSet, SharedCredentials};
 use crate::crypto::{constant_time_eq, signature, signing_key};
 use crate::time::parse_amz_date;
 
@@ -166,10 +166,14 @@ struct Signed<'a> {
 }
 
 /// Verifies SigV4 signatures against a set of configured keys.
+///
+/// The keys live in a [`SharedCredentials`] handle: a reload through any clone of
+/// that handle takes effect for every request that starts afterwards, while a
+/// request in flight keeps the snapshot it started with.
 #[derive(Debug, Clone)]
 pub struct Verifier {
     region: String,
-    keys: HashMap<String, SecretKey>,
+    credentials: SharedCredentials,
     allow_unsigned_payload: bool,
 }
 
@@ -178,15 +182,32 @@ impl Verifier {
     pub fn new(region: impl Into<String>) -> Self {
         Self {
             region: region.into(),
-            keys: HashMap::new(),
+            credentials: SharedCredentials::default(),
             allow_unsigned_payload: false,
         }
     }
 
     /// Adds or replaces one access key.
+    ///
+    /// The verifier gets its own copy of the keys, so a [`SharedCredentials`]
+    /// handle passed to [`Verifier::with_credentials`] earlier no longer
+    /// reaches it.
     pub fn with_key(mut self, access_key: impl Into<String>, secret: SecretKey) -> Self {
-        self.keys.insert(access_key.into(), secret);
+        let mut set: CredentialSet = (*self.credentials.current()).clone();
+        set.replace(access_key, secret);
+        self.credentials = SharedCredentials::new(set);
         self
+    }
+
+    /// Verifies against `credentials`, whose reloads take effect here.
+    pub fn with_credentials(mut self, credentials: SharedCredentials) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    /// The credential handle this verifier reads.
+    pub fn credentials(&self) -> &SharedCredentials {
+        &self.credentials
     }
 
     /// Accepts a header-signed request without `x-amz-content-sha256`, treating
@@ -204,7 +225,7 @@ impl Verifier {
 
     /// Number of configured access keys.
     pub fn key_count(&self) -> usize {
-        self.keys.len()
+        self.credentials.current().len()
     }
 
     /// Whether a missing `x-amz-content-sha256` is accepted.
@@ -378,7 +399,8 @@ impl Verifier {
     }
 
     /// Looks the key up first, then computes and compares the signature in
-    /// constant time.
+    /// constant time. During a rotation an access key has several secrets; the
+    /// request is accepted when any of them produces the signature.
     fn check_signature(
         &self,
         head: &RequestHead<'_>,
@@ -387,9 +409,9 @@ impl Verifier {
         payload_line: &str,
         presigned: bool,
     ) -> Result<(), AuthError> {
-        let secret = self
-            .keys
-            .get(signed.access_key)
+        let credentials = self.credentials.current();
+        let secrets = credentials
+            .secrets(signed.access_key)
             .ok_or(AuthError::UnknownAccessKey)?;
 
         let canonical = canonical_request(head, &signed.signed_headers, payload_line, presigned);
@@ -398,18 +420,20 @@ impl Verifier {
             signed.scope_date, signed.region, signed.service, signed.terminator
         );
         let to_sign = string_to_sign(timestamp, &scope, &canonical);
-        let key = signing_key(
-            secret.expose(),
-            signed.scope_date,
-            signed.region,
-            signed.service,
-        );
-        let expected = signature(&key, &to_sign);
+        let provided = signed.signature.to_ascii_lowercase();
 
-        if constant_time_eq(
-            expected.as_bytes(),
-            signed.signature.to_ascii_lowercase().as_bytes(),
-        ) {
+        // Every secret is tried, without stopping at the first match.
+        let matched = secrets.iter().fold(false, |matched, secret| {
+            let key = signing_key(
+                secret.expose(),
+                signed.scope_date,
+                signed.region,
+                signed.service,
+            );
+            let expected = signature(&key, &to_sign);
+            matched | constant_time_eq(expected.as_bytes(), provided.as_bytes())
+        });
+        if matched {
             Ok(())
         } else {
             Err(AuthError::SignatureMismatch)
