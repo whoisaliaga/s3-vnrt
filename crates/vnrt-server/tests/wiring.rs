@@ -6,6 +6,8 @@ use bytes::Bytes;
 use clap::Parser as _;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Full};
+use vnrt_blob::LocalBlobs;
+use vnrt_core::{BlobRef, BlobStore as _};
 use vnrt_http::Limits;
 use vnrt_server::{Config, EXPOSURE_WARNING, METADATA_FILE, build_app, exposure_warning};
 
@@ -353,5 +355,175 @@ async fn listings_page_through_the_redb_index_after_a_restart() {
             "logs/2026-02.log",
             "logs/nested/deep.log"
         ]
+    );
+}
+
+/// Calls the app and keeps the response headers.
+async fn call_headers(
+    app: &vnrt_http::App,
+    method: Method,
+    path: &str,
+    body: &[u8],
+) -> (StatusCode, http::HeaderMap, Bytes) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .body(Full::new(Bytes::copy_from_slice(body)))
+        .expect("request");
+    let response = app.handle(request).await;
+    let (parts, body) = response.into_parts();
+    let body = body.collect().await.expect("body").to_bytes();
+    (parts.status, parts.headers, body)
+}
+
+fn version_header(headers: &http::HeaderMap) -> &str {
+    headers
+        .get("x-amz-version-id")
+        .expect("x-amz-version-id")
+        .to_str()
+        .expect("ascii")
+}
+
+/// Writes `meta.redb` exactly as the release before versioning (ADR-0008) did:
+/// an `objects` table keyed `(bucket, key)` holding records without version
+/// fields.
+fn write_unversioned_database(path: &Path, bucket: &str, key: &str, blob: &BlobRef) {
+    use redb::{Database, TableDefinition};
+    use vnrt_core::{BucketInfo, BucketName, EntityTag, ObjectKey};
+
+    const BUCKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("buckets");
+    const OBJECTS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("objects");
+
+    /// `ObjectMeta` exactly as it was serialized before versioning.
+    #[derive(serde::Serialize)]
+    struct UnversionedObject {
+        bucket: BucketName,
+        key: ObjectKey,
+        size: u64,
+        etag: EntityTag,
+        content_type: Option<String>,
+        user_metadata: std::collections::BTreeMap<String, String>,
+        checksum_crc32c: Option<String>,
+        blob: vnrt_core::BlobId,
+        modified_at: std::time::SystemTime,
+    }
+
+    let owner = BucketName::parse(bucket).expect("bucket");
+    let info = BucketInfo {
+        name: owner.clone(),
+        created_at: std::time::SystemTime::now(),
+    };
+    let object = UnversionedObject {
+        bucket: owner.clone(),
+        key: ObjectKey::parse(key).expect("key"),
+        size: blob.digests.size,
+        etag: EntityTag::from_md5_hex(blob.digests.md5_hex.clone()),
+        content_type: Some("text/plain".into()),
+        user_metadata: Default::default(),
+        checksum_crc32c: None,
+        blob: blob.id,
+        modified_at: std::time::SystemTime::now(),
+    };
+
+    let db = Database::create(path).expect("create legacy database");
+    let write = db.begin_write().expect("begin");
+    {
+        let mut buckets = write.open_table(BUCKETS).expect("buckets");
+        buckets
+            .insert(
+                bucket,
+                postcard::to_stdvec(&info).expect("encode").as_slice(),
+            )
+            .expect("insert bucket");
+        let mut objects = write.open_table(OBJECTS).expect("objects");
+        objects
+            .insert(
+                (bucket, key),
+                postcard::to_stdvec(&object).expect("encode").as_slice(),
+            )
+            .expect("insert object");
+    }
+    write.commit().expect("commit");
+}
+
+#[tokio::test]
+async fn a_database_from_before_versioning_still_serves_its_objects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let blob = {
+        let blobs = LocalBlobs::open(&data_dir).await.expect("blob store");
+        let body: vnrt_core::ByteStream = Box::pin(futures_util::stream::once(async {
+            Ok(Bytes::from_static(b"stored before versioning"))
+        }));
+        blobs.put(body).await.expect("legacy blob")
+    };
+    write_unversioned_database(
+        &data_dir.join(METADATA_FILE),
+        "legacy",
+        "old/report.txt",
+        &blob,
+    );
+
+    let app = build_app(&data_dir)
+        .await
+        .expect("start on a legacy database");
+
+    let (status, headers, body) =
+        call_headers(&app, Method::GET, "/legacy/old/report.txt", b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"stored before versioning");
+    assert_eq!(version_header(&headers), "null");
+    let (status, _, body) = call_headers(
+        &app,
+        Method::GET,
+        "/legacy/old/report.txt?versionId=null",
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"stored before versioning");
+    let (_, body) = call(&app, Method::GET, "/legacy?list-type=2", b"").await;
+    assert_eq!(
+        texts(std::str::from_utf8(&body).unwrap(), "Key"),
+        ["old/report.txt"]
+    );
+
+    // New writes stack on top of the adopted version, and a delete hides both.
+    let (status, headers, _) =
+        call_headers(&app, Method::PUT, "/legacy/old/report.txt", b"rewritten").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(version_header(&headers), "null");
+    let (status, headers, _) =
+        call_headers(&app, Method::DELETE, "/legacy/old/report.txt", b"").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        headers
+            .get("x-amz-delete-marker")
+            .map(|v| v.to_str().unwrap()),
+        Some("true")
+    );
+    assert_eq!(
+        call(&app, Method::GET, "/legacy/old/report.txt", b"")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    drop(app);
+
+    // The migration is durable: after a restart the adopted version still reads.
+    let app = build_app(&data_dir).await.expect("restart");
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/legacy/old/report.txt?versionId=null",
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"stored before versioning");
+    assert_eq!(
+        call(&app, Method::DELETE, "/legacy", b"").await.0,
+        StatusCode::CONFLICT,
+        "versions remain, so the bucket stays"
     );
 }

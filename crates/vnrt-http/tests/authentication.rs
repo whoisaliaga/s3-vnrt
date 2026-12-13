@@ -22,8 +22,8 @@ use vnrt_auth::{
 };
 use vnrt_core::memory::{InMemoryBlobs, InMemoryMetadata};
 use vnrt_core::{
-    BlobId, BlobRef, BlobStore, BucketInfo, BucketName, ByteRange, ByteStream, ListQuery,
-    MetadataStore, ObjectKey, ObjectMeta, ObjectPage, Result,
+    BlobId, BlobRef, BlobStore, BucketInfo, BucketName, ByteRange, ByteStream, DeleteOutcome,
+    ListQuery, MetadataStore, NewObject, ObjectKey, ObjectMeta, ObjectPage, Result, VersionId,
 };
 use vnrt_http::{App, Authentication};
 
@@ -63,22 +63,28 @@ impl MetadataStore for CountingMetadata {
         self.tick();
         self.inner.list_buckets().await
     }
-    async fn put_object(&self, meta: &ObjectMeta) -> Result<()> {
+    async fn put_object(&self, meta: &NewObject) -> Result<VersionId> {
         self.tick();
         self.object_writes.fetch_add(1, Ordering::SeqCst);
         self.inner.put_object(meta).await
     }
-    async fn get_object(&self, bucket: &BucketName, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
+    async fn get_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version: Option<&VersionId>,
+    ) -> Result<Option<ObjectMeta>> {
         self.tick();
-        self.inner.get_object(bucket, key).await
+        self.inner.get_object(bucket, key, version).await
     }
     async fn delete_object(
         &self,
         bucket: &BucketName,
         key: &ObjectKey,
-    ) -> Result<Option<ObjectMeta>> {
+        version: Option<&VersionId>,
+    ) -> Result<DeleteOutcome> {
         self.tick();
-        self.inner.delete_object(bucket, key).await
+        self.inner.delete_object(bucket, key, version).await
     }
     async fn list_objects(&self, query: ListQuery<'_>) -> Result<ObjectPage> {
         self.tick();

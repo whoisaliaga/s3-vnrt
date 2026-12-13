@@ -11,6 +11,8 @@
 //!   `x-amz-checksum-crc32c` integrity headers.
 //! - [`list`] parses `ListObjectsV2` queries, mints continuation tokens, and
 //!   writes the `ListBuckets` and `ListObjectsV2` documents.
+//! - [`version`] reads `?versionId=` and names the versioning headers
+//!   (ADR-0008).
 //! - [`xml`] is the single XML escaping helper and timestamp renderer.
 
 pub mod checksum;
@@ -18,9 +20,11 @@ pub mod error;
 pub mod list;
 pub mod path;
 pub mod range;
+pub mod version;
 pub mod xml;
 
 pub use error::S3Error;
 pub use list::{ListObjectsV2Page, ListObjectsV2Request};
 pub use path::decode_path_segment;
 pub use range::{RangeSpec, parse_range};
+pub use version::version_id_from_query;

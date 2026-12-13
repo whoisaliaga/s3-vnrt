@@ -13,9 +13,13 @@ use http::header::{
 };
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Body;
-use vnrt_core::{BlobId, BucketName, ByteRange, Digests, EntityTag, Error, ObjectKey, ObjectMeta};
+use vnrt_core::{
+    BlobId, BucketName, ByteRange, DeleteOutcome, Digests, EntityTag, Error, NewObject, ObjectKey,
+    VersionId,
+};
 use vnrt_s3::checksum::{self, CHECKSUM_CRC32C, CONTENT_MD5};
 use vnrt_s3::list::{list_buckets_xml, list_objects_v2_xml};
+use vnrt_s3::version::{DELETE_MARKER_HEADER, VERSION_ID_HEADER};
 use vnrt_s3::{ListObjectsV2Page, ListObjectsV2Request, S3Error, parse_range};
 
 use crate::App;
@@ -77,13 +81,13 @@ where
         Route::CreateBucket(bucket) => create_bucket(app, bucket).await,
         Route::DeleteBucket(bucket) => delete_bucket(app, bucket).await,
         Route::PutObject(bucket, key) => put_object(app, bucket, key, request).await,
-        Route::GetObject(bucket, key) => {
-            read_object(app, bucket, key, request.headers(), true).await
+        Route::GetObject(bucket, key, version) => {
+            read_object(app, bucket, key, version, request.headers(), true).await
         }
-        Route::HeadObject(bucket, key) => {
-            read_object(app, bucket, key, request.headers(), false).await
+        Route::HeadObject(bucket, key, version) => {
+            read_object(app, bucket, key, version, request.headers(), false).await
         }
-        Route::DeleteObject(bucket, key) => delete_object(app, bucket, key).await,
+        Route::DeleteObject(bucket, key, version) => delete_object(app, bucket, key, version).await,
     }
 }
 
@@ -211,12 +215,13 @@ impl ExpectedDigests {
     }
 }
 
-/// Stores an object: blob first, metadata second, response last (ADR-0003).
+/// Stores a new version of an object: blob first, metadata second, response
+/// last (ADR-0003). The response names the new version in `x-amz-version-id`.
 ///
 /// Every refusal after the blob write (a body that does not match its signed
 /// `x-amz-content-sha256`, a digest mismatch, a failed metadata write) deletes
-/// the fresh blob and leaves any existing object under the key untouched,
-/// because its metadata is never replaced.
+/// the fresh blob and leaves no version behind; earlier versions under the key
+/// are never touched (ADR-0008).
 async fn put_object<B>(
     app: &App,
     bucket: BucketName,
@@ -281,7 +286,7 @@ where
         return Err(error);
     }
 
-    let meta = ObjectMeta {
+    let object = NewObject {
         bucket,
         key,
         size: blob.digests.size,
@@ -293,15 +298,19 @@ where
         modified_at: SystemTime::now(),
     };
 
-    if let Err(error) = app.meta.put_object(&meta).await {
-        discard_blob(app, &blob.id).await;
-        return Err(domain(error));
-    }
+    let version = match app.meta.put_object(&object).await {
+        Ok(version) => version,
+        Err(error) => {
+            discard_blob(app, &blob.id).await;
+            return Err(domain(error));
+        }
+    };
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(ETAG, header_value(&meta.etag.to_string())?);
-    if let Some(crc32c) = &meta.checksum_crc32c {
+        .header(ETAG, header_value(&object.etag.to_string())?)
+        .header(VERSION_ID_HEADER, header_value(version.as_str())?);
+    if let Some(crc32c) = &object.checksum_crc32c {
         builder = builder.header(CHECKSUM_CRC32C, header_value(crc32c)?);
     }
     Ok(builder.body(body::empty()).expect("valid response"))
@@ -327,17 +336,44 @@ fn md5_bytes(hex: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-/// Serves `GET` (with `with_body`) and `HEAD` for an object.
+/// Serves `GET` (with `with_body`) and `HEAD` for the current version of an
+/// object, or for the named `version`.
+///
+/// A delete marker has no bytes: as the current version it is `404 NoSuchKey`,
+/// named it is `404 NoSuchVersion`, and both carry `x-amz-delete-marker: true`
+/// and the marker's id. A named version that does not exist under the key is
+/// `404 NoSuchVersion`.
 async fn read_object(
     app: &App,
     bucket: BucketName,
     key: ObjectKey,
+    version: Option<VersionId>,
     headers: &HeaderMap,
     with_body: bool,
 ) -> HandlerResult {
-    let meta = match app.meta.get_object(&bucket, &key).await.map_err(domain)? {
+    let missing = || match version {
+        Some(_) => S3Error::no_such_version(),
+        None => S3Error::no_such_key(),
+    };
+    let meta = match app
+        .meta
+        .get_object(&bucket, &key, version.as_ref())
+        .await
+        .map_err(domain)?
+    {
         Some(meta) => meta,
-        None => return Err(missing_object(app, &bucket).await),
+        None => return Err(missing_object(app, &bucket, missing()).await),
+    };
+    if meta.is_delete_marker {
+        let mut response = error_response(&missing(), !with_body);
+        let headers = response.headers_mut();
+        headers.insert(DELETE_MARKER_HEADER, HeaderValue::from_static("true"));
+        headers.insert(VERSION_ID_HEADER, header_value(meta.version_id.as_str())?);
+        return Ok(response);
+    }
+    let Some(blob) = meta.blob else {
+        tracing::error!(bucket = %bucket, key = %key, version = %meta.version_id, "data version without a blob");
+        return Err(S3Error::internal());
     };
 
     // A malformed or multi-range header is ignored and the whole object served.
@@ -356,7 +392,8 @@ async fn read_object(
             header_value(meta.content_type.as_deref().unwrap_or(DEFAULT_CONTENT_TYPE))?,
         )
         .header(LAST_MODIFIED, httpdate::fmt_http_date(meta.modified_at))
-        .header(ACCEPT_RANGES, "bytes");
+        .header(ACCEPT_RANGES, "bytes")
+        .header(VERSION_ID_HEADER, header_value(meta.version_id.as_str())?);
     if let Some(crc32c) = &meta.checksum_crc32c {
         builder = builder.header(CHECKSUM_CRC32C, header_value(crc32c)?);
     }
@@ -377,11 +414,7 @@ async fn read_object(
     };
 
     let response_body = if with_body {
-        let stream = app
-            .blobs
-            .get(&meta.blob, blob_range)
-            .await
-            .map_err(domain)?;
+        let stream = app.blobs.get(&blob, blob_range).await.map_err(domain)?;
         body::streaming(stream, len)
     } else {
         body::empty()
@@ -394,40 +427,57 @@ async fn read_object(
         .expect("valid response"))
 }
 
-/// Deletes an object and then its blob. Deleting a missing key succeeds.
-async fn delete_object(app: &App, bucket: BucketName, key: ObjectKey) -> HandlerResult {
-    match app
+/// Deletes an object without destroying data, or one named version for good.
+///
+/// Without `version`, a delete marker becomes the current version and every
+/// byte stays recoverable (ADR-0008 §3); the response names the marker. With
+/// it, exactly that version's metadata is removed first and only then its blob,
+/// so a crash leaves an orphan blob, never a version without bytes (ADR-0003).
+/// Removing a version that does not exist succeeds and changes nothing.
+async fn delete_object(
+    app: &App,
+    bucket: BucketName,
+    key: ObjectKey,
+    version: Option<VersionId>,
+) -> HandlerResult {
+    let outcome = app
         .meta
-        .delete_object(&bucket, &key)
+        .delete_object(&bucket, &key, version.as_ref())
         .await
-        .map_err(domain)?
-    {
-        Some(meta) => {
-            // The metadata is gone, so the object is deleted. A blob that cannot be
-            // removed now is an orphan for garbage collection, not an error.
-            if let Err(error) = app.blobs.delete(&meta.blob).await {
-                tracing::warn!(blob = %meta.blob, %error, "could not remove deleted object's blob");
-            }
-        }
-        None => {
-            if app
-                .meta
-                .get_bucket(&bucket)
-                .await
-                .map_err(domain)?
-                .is_none()
+        .map_err(domain)?;
+
+    let (version, is_delete_marker) = match outcome {
+        DeleteOutcome::MarkerCreated(marker) => (marker, true),
+        DeleteOutcome::VersionRemoved(removed) => {
+            // The version is gone, so it is deleted. A blob that cannot be removed
+            // now is an orphan for garbage collection, not an error.
+            if let Some(blob) = removed.blob
+                && let Err(error) = app.blobs.delete(&blob).await
             {
-                return Err(domain(Error::NoSuchBucket(bucket.to_string())));
+                tracing::warn!(%blob, %error, "could not remove deleted version's blob");
             }
+            (removed.version_id, removed.is_delete_marker)
         }
+        DeleteOutcome::VersionNotFound => match version {
+            Some(version) => (version, false),
+            None => return Ok(no_content()),
+        },
+    };
+
+    let mut response = no_content();
+    let headers = response.headers_mut();
+    headers.insert(VERSION_ID_HEADER, header_value(version.as_str())?);
+    if is_delete_marker {
+        headers.insert(DELETE_MARKER_HEADER, HeaderValue::from_static("true"));
     }
-    Ok(no_content())
+    Ok(response)
 }
 
-/// Chooses between `NoSuchBucket` and `NoSuchKey` for a missing object.
-async fn missing_object(app: &App, bucket: &BucketName) -> S3Error {
+/// Chooses between `NoSuchBucket` and `not_found` for a missing object or
+/// version.
+async fn missing_object(app: &App, bucket: &BucketName, not_found: S3Error) -> S3Error {
     match app.meta.get_bucket(bucket).await {
-        Ok(Some(_)) => S3Error::no_such_key(),
+        Ok(Some(_)) => not_found,
         Ok(None) => domain(Error::NoSuchBucket(bucket.to_string())),
         Err(error) => domain(error),
     }

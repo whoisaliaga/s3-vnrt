@@ -112,7 +112,7 @@ impl ListObjectsV2Request {
 }
 
 /// Percent-decodes one query component; `+` is a space, as in form encoding.
-fn decode_query_component(raw: &str) -> Result<String, S3Error> {
+pub(crate) fn decode_query_component(raw: &str) -> Result<String, S3Error> {
     let spaced = raw.replace('+', " ");
     percent_decode_str(&spaced)
         .decode_utf8()
@@ -252,7 +252,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use vnrt_core::{BlobId, BucketName, EntityTag};
+    use vnrt_core::{BlobId, BucketName, EntityTag, VersionId};
 
     use super::*;
 
@@ -367,12 +367,14 @@ mod tests {
         ObjectMeta {
             bucket: BucketName::parse("docs").unwrap(),
             key: key(raw),
+            version_id: VersionId::null(),
+            is_delete_marker: false,
             size: 5,
             etag: EntityTag::from_md5_hex("5d41402abc4b2a76b9719d911017c592"),
             content_type: None,
             user_metadata: BTreeMap::new(),
             checksum_crc32c: None,
-            blob: BlobId::from_bytes([0; 16]),
+            blob: Some(BlobId::from_bytes([0; 16])),
             modified_at: UNIX_EPOCH + Duration::from_millis(1_769_850_307_042),
         }
     }

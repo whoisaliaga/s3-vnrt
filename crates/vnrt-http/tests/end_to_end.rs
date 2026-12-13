@@ -15,8 +15,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use vnrt_core::memory::{InMemoryBlobs, InMemoryMetadata};
 use vnrt_core::{
-    BlobId, BlobRef, BlobStore, BucketInfo, BucketName, ByteRange, ByteStream, Error, ListQuery,
-    MetadataStore, ObjectKey, ObjectMeta, ObjectPage, Result,
+    BlobId, BlobRef, BlobStore, BucketInfo, BucketName, ByteRange, ByteStream, DeleteOutcome,
+    Error, ListQuery, MetadataStore, NewObject, ObjectKey, ObjectMeta, ObjectPage, Result,
+    VersionId,
 };
 use vnrt_http::{App, Limits};
 
@@ -284,7 +285,7 @@ async fn missing_objects_and_buckets_are_404_xml() {
 async fn deleting_a_non_empty_bucket_is_a_conflict() {
     let harness = Harness::in_memory().await;
     harness.create_bucket("docs").await;
-    harness.put("/docs/abc", b"data").await;
+    let put = harness.put("/docs/abc", b"data").await;
 
     let refused = harness.send(Method::DELETE, "/docs", &[], b"").await;
     assert_xml_error(&refused, StatusCode::CONFLICT, "BucketNotEmpty");
@@ -300,6 +301,23 @@ async fn deleting_a_non_empty_bucket_is_a_conflict() {
         StatusCode::NOT_FOUND,
         "NoSuchKey",
     );
+
+    // Every bucket is versioned (ADR-0008 §5): the data version and both
+    // delete markers remain, so the bucket is still not empty.
+    let still_refused = harness.send(Method::DELETE, "/docs", &[], b"").await;
+    assert_xml_error(&still_refused, StatusCode::CONFLICT, "BucketNotEmpty");
+    for reply in [&put, &deleted, &again] {
+        let version = reply.header("x-amz-version-id").expect("version id");
+        let removed = harness
+            .send(
+                Method::DELETE,
+                &format!("/docs/abc?versionId={version}"),
+                &[],
+                b"",
+            )
+            .await;
+        assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    }
 
     let bucket = harness.send(Method::DELETE, "/docs", &[], b"").await;
     assert_eq!(bucket.status, StatusCode::NO_CONTENT);
@@ -394,18 +412,24 @@ impl MetadataStore for FailingObjectWrites {
     async fn list_buckets(&self) -> Result<Vec<BucketInfo>> {
         self.inner.list_buckets().await
     }
-    async fn put_object(&self, _meta: &ObjectMeta) -> Result<()> {
+    async fn put_object(&self, _meta: &NewObject) -> Result<VersionId> {
         Err(Error::Metadata("disk full".into()))
     }
-    async fn get_object(&self, bucket: &BucketName, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
-        self.inner.get_object(bucket, key).await
+    async fn get_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version: Option<&VersionId>,
+    ) -> Result<Option<ObjectMeta>> {
+        self.inner.get_object(bucket, key, version).await
     }
     async fn delete_object(
         &self,
         bucket: &BucketName,
         key: &ObjectKey,
-    ) -> Result<Option<ObjectMeta>> {
-        self.inner.delete_object(bucket, key).await
+        version: Option<&VersionId>,
+    ) -> Result<DeleteOutcome> {
+        self.inner.delete_object(bucket, key, version).await
     }
     async fn list_objects(&self, query: ListQuery<'_>) -> Result<ObjectPage> {
         self.inner.list_objects(query).await
@@ -439,15 +463,30 @@ async fn failed_metadata_write_deletes_the_blob() {
 }
 
 #[tokio::test]
-async fn deleting_an_object_deletes_its_blob() {
+async fn only_removing_a_version_deletes_its_blob() {
     let blobs = Arc::new(RecordingBlobs::default());
     let harness = Harness::start(Arc::new(InMemoryMetadata::new()), blobs.clone()).await;
     harness.create_bucket("docs").await;
-    harness.put("/docs/key", b"payload").await;
+    let put = harness.put("/docs/key", b"payload").await;
+    let version = put.header("x-amz-version-id").expect("version id");
 
-    let reply = harness.send(Method::DELETE, "/docs/key", &[], b"").await;
+    // A plain delete only hides the object behind a marker (ADR-0008 §3).
+    let marked = harness.send(Method::DELETE, "/docs/key", &[], b"").await;
+    assert_eq!(marked.status, StatusCode::NO_CONTENT);
+    assert!(blobs.deleted.lock().unwrap().is_empty());
 
-    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let removed = harness
+        .send(
+            Method::DELETE,
+            &format!("/docs/key?versionId={version}"),
+            &[],
+            b"",
+        )
+        .await;
+
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert_eq!(removed.header("x-amz-version-id"), Some(version));
+    assert_eq!(removed.header("x-amz-delete-marker"), None);
     assert_eq!(
         *blobs.deleted.lock().unwrap(),
         *blobs.written.lock().unwrap()
@@ -837,4 +876,256 @@ async fn head_on_a_missing_bucket_is_404_without_a_body() {
 
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert!(reply.body.is_empty());
+}
+
+/// The `x-amz-version-id` a reply carries.
+fn version_of(reply: &Reply) -> String {
+    reply
+        .header("x-amz-version-id")
+        .unwrap_or_else(|| panic!("no x-amz-version-id: {:?}", reply.headers))
+        .to_owned()
+}
+
+#[tokio::test]
+async fn overwrites_keep_every_version_readable_by_id() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+    let bodies: [&[u8]; 3] = [b"first", b"second body", b"third"];
+    let mut versions = Vec::new();
+    for body in bodies {
+        let put = harness.put("/docs/key", body).await;
+        assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+        versions.push(version_of(&put));
+    }
+
+    assert!(
+        versions[0] != versions[1] && versions[1] != versions[2] && versions[0] != versions[2],
+        "{versions:?}"
+    );
+    let current = harness.get("/docs/key").await;
+    assert_eq!(current.status, StatusCode::OK);
+    assert_eq!(current.body.as_ref(), b"third");
+    assert_eq!(version_of(&current), versions[2]);
+    for (body, version) in bodies.iter().zip(&versions) {
+        let path = format!("/docs/key?versionId={version}");
+        let get = harness.get(&path).await;
+        assert_eq!(get.status, StatusCode::OK, "{}", get.text());
+        assert_eq!(get.body.as_ref(), *body);
+        assert_eq!(version_of(&get), *version);
+
+        let head = harness.send(Method::HEAD, &path, &[], b"").await;
+        assert_eq!(head.status, StatusCode::OK);
+        assert_eq!(version_of(&head), *version);
+        assert_eq!(
+            head.header("content-length"),
+            Some(body.len().to_string().as_str())
+        );
+    }
+    // A ranged read of an old version slices that version's bytes.
+    let ranged = harness
+        .send(
+            Method::GET,
+            &format!("/docs/key?versionId={}", versions[1]),
+            &[("range", "bytes=0-5")],
+            b"",
+        )
+        .await;
+    assert_eq!(ranged.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ranged.body.as_ref(), b"second");
+
+    // Listing still shows the key once, as its current version.
+    let listing = harness.get("/docs?list-type=2").await.text();
+    assert_eq!(listing.matches("<Key>key</Key>").count(), 1, "{listing}");
+    assert!(listing.contains("<Size>5</Size>"), "{listing}");
+}
+
+#[tokio::test]
+async fn deleting_creates_a_marker_and_keeps_the_history() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+    let data = version_of(&harness.put("/docs/key", b"kept bytes").await);
+
+    let deleted = harness.send(Method::DELETE, "/docs/key", &[], b"").await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(deleted.header("x-amz-delete-marker"), Some("true"));
+    let marker = version_of(&deleted);
+    assert_ne!(marker, data);
+
+    let get = harness.get("/docs/key").await;
+    assert_xml_error(&get, StatusCode::NOT_FOUND, "NoSuchKey");
+    assert_eq!(get.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(version_of(&get), marker);
+    let head = harness.send(Method::HEAD, "/docs/key", &[], b"").await;
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert!(head.body.is_empty());
+    assert_eq!(head.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(version_of(&head), marker);
+
+    let old = harness.get(&format!("/docs/key?versionId={data}")).await;
+    assert_eq!(old.status, StatusCode::OK);
+    assert_eq!(old.body.as_ref(), b"kept bytes");
+    assert_eq!(old.header("x-amz-delete-marker"), None);
+
+    let named_marker = harness.get(&format!("/docs/key?versionId={marker}")).await;
+    assert_xml_error(&named_marker, StatusCode::NOT_FOUND, "NoSuchVersion");
+    assert_eq!(named_marker.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(version_of(&named_marker), marker);
+
+    let unknown = harness
+        .get("/docs/key?versionId=0000000000000001deadbeef")
+        .await;
+    assert_xml_error(&unknown, StatusCode::NOT_FOUND, "NoSuchVersion");
+    assert_eq!(unknown.header("x-amz-delete-marker"), None);
+    let malformed = harness.get("/docs/key?versionId=not-a-version").await;
+    assert_xml_error(&malformed, StatusCode::BAD_REQUEST, "InvalidArgument");
+    assert_xml_error(
+        &harness.get(&format!("/ghost/key?versionId={data}")).await,
+        StatusCode::NOT_FOUND,
+        "NoSuchBucket",
+    );
+
+    let listing = harness.get("/docs?list-type=2").await.text();
+    assert!(listing.contains("<KeyCount>0</KeyCount>"), "{listing}");
+}
+
+#[tokio::test]
+async fn removing_the_marker_recovers_the_previous_version() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+    harness.put("/docs/key", b"older").await;
+    let newest = version_of(&harness.put("/docs/key", b"newest").await);
+    let marker = version_of(&harness.send(Method::DELETE, "/docs/key", &[], b"").await);
+
+    let removed = harness
+        .send(
+            Method::DELETE,
+            &format!("/docs/key?versionId={marker}"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert_eq!(version_of(&removed), marker);
+    assert_eq!(removed.header("x-amz-delete-marker"), Some("true"));
+
+    let get = harness.get("/docs/key").await;
+    assert_eq!(get.status, StatusCode::OK);
+    assert_eq!(get.body.as_ref(), b"newest");
+    assert_eq!(version_of(&get), newest);
+
+    // Removing the newest data version falls back to the one before it.
+    harness
+        .send(
+            Method::DELETE,
+            &format!("/docs/key?versionId={newest}"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(harness.get("/docs/key").await.body.as_ref(), b"older");
+}
+
+#[tokio::test]
+async fn a_lone_delete_marker_keeps_the_bucket() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+    let data = version_of(&harness.put("/docs/key", b"payload").await);
+    let marker = version_of(&harness.send(Method::DELETE, "/docs/key", &[], b"").await);
+    let removed = harness
+        .send(
+            Method::DELETE,
+            &format!("/docs/key?versionId={data}"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert_xml_error(
+        &harness.get(&format!("/docs/key?versionId={data}")).await,
+        StatusCode::NOT_FOUND,
+        "NoSuchVersion",
+    );
+
+    let refused = harness.send(Method::DELETE, "/docs", &[], b"").await;
+    assert_xml_error(&refused, StatusCode::CONFLICT, "BucketNotEmpty");
+
+    harness
+        .send(
+            Method::DELETE,
+            &format!("/docs/key?versionId={marker}"),
+            &[],
+            b"",
+        )
+        .await;
+    let deleted = harness.send(Method::DELETE, "/docs", &[], b"").await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn removing_an_unknown_version_changes_nothing() {
+    let blobs = Arc::new(RecordingBlobs::default());
+    let harness = Harness::start(Arc::new(InMemoryMetadata::new()), blobs.clone()).await;
+    harness.create_bucket("docs").await;
+    let data = version_of(&harness.put("/docs/key", b"payload").await);
+    let unknown = "0000000000000001deadbeef";
+
+    let reply = harness
+        .send(
+            Method::DELETE,
+            &format!("/docs/key?versionId={unknown}"),
+            &[],
+            b"",
+        )
+        .await;
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(version_of(&reply), unknown);
+    assert!(blobs.deleted.lock().unwrap().is_empty());
+    let get = harness.get("/docs/key").await;
+    assert_eq!(get.body.as_ref(), b"payload");
+    assert_eq!(version_of(&get), data);
+}
+
+#[tokio::test]
+async fn a_rejected_upload_leaves_no_version() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+    let original = version_of(&harness.put("/docs/key", b"original").await);
+
+    let rejected = harness
+        .send(
+            Method::PUT,
+            "/docs/key",
+            &[("content-md5", "AAAAAAAAAAAAAAAAAAAAAA==")],
+            b"replacement",
+        )
+        .await;
+
+    assert_xml_error(&rejected, StatusCode::BAD_REQUEST, "BadDigest");
+    assert_eq!(rejected.header("x-amz-version-id"), None);
+    let get = harness.get("/docs/key").await;
+    assert_eq!(get.body.as_ref(), b"original");
+    assert_eq!(version_of(&get), original, "no new version became current");
+}
+
+#[tokio::test]
+async fn list_object_versions_is_not_implemented() {
+    let harness = Harness::in_memory().await;
+    harness.create_bucket("docs").await;
+    harness.put("/docs/key", b"payload").await;
+
+    for path in ["/docs?versions", "/docs?versions&prefix=k"] {
+        assert_xml_error(
+            &harness.get(path).await,
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+        );
+    }
+    assert_xml_error(
+        &harness
+            .send(Method::PUT, "/docs/key?versionId=null", &[], b"x")
+            .await,
+        StatusCode::NOT_IMPLEMENTED,
+        "NotImplemented",
+    );
 }

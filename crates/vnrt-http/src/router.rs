@@ -5,14 +5,18 @@
 //! exactly once, here, at the boundary.
 
 use http::Method;
-use vnrt_core::{BucketName, ObjectKey};
-use vnrt_s3::{ListObjectsV2Request, S3Error, decode_path_segment};
+use vnrt_core::{BucketName, ObjectKey, VersionId};
+use vnrt_s3::version::VERSION_ID_PARAM;
+use vnrt_s3::{ListObjectsV2Request, S3Error, decode_path_segment, version_id_from_query};
 
 /// Query parameters that select an S3 sub-resource or a different operation.
 ///
 /// A request carrying any of them is not a plain object or bucket operation, so
-/// it is refused as `NotImplemented` instead of being misread as one. The only
-/// exception is [`LIST_TYPE`] on `GET /{bucket}`, which selects `ListObjectsV2`.
+/// it is refused as `NotImplemented` instead of being misread as one. The
+/// exceptions are [`LIST_TYPE`] on `GET /{bucket}`, which selects
+/// `ListObjectsV2`, and [`VERSION_ID_PARAM`] on `GET`, `HEAD` and `DELETE` of an
+/// object, which names one version of it (ADR-0008). `versions`
+/// (`ListObjectVersions`) is not implemented yet and stays `501`.
 const SUBRESOURCES: &[&str] = &[
     "accelerate",
     "acl",
@@ -72,34 +76,39 @@ pub enum Route {
     DeleteBucket(BucketName),
     /// `PUT /{bucket}/{key}`
     PutObject(BucketName, ObjectKey),
-    /// `GET /{bucket}/{key}`
-    GetObject(BucketName, ObjectKey),
-    /// `HEAD /{bucket}/{key}`
-    HeadObject(BucketName, ObjectKey),
-    /// `DELETE /{bucket}/{key}`
-    DeleteObject(BucketName, ObjectKey),
+    /// `GET /{bucket}/{key}`, of the current version or of `?versionId=`
+    GetObject(BucketName, ObjectKey, Option<VersionId>),
+    /// `HEAD /{bucket}/{key}`, of the current version or of `?versionId=`
+    HeadObject(BucketName, ObjectKey, Option<VersionId>),
+    /// `DELETE /{bucket}/{key}`: a delete marker, or with `?versionId=` the
+    /// removal of exactly that version
+    DeleteObject(BucketName, ObjectKey, Option<VersionId>),
 }
 
 /// Resolves a request to a [`Route`].
 ///
-/// Fails with `400` when the path does not decode or validate, and with
-/// `501 NotImplemented` for every S3 operation this unit does not provide.
+/// Fails with `400` when the path or a `versionId` does not decode or validate,
+/// and with `501 NotImplemented` for every S3 operation this unit does not
+/// provide.
 /// `GET /{bucket}` is `ListObjectsV2` only with `list-type=2`; without it (V1),
 /// or with `encoding-type` or `fetch-owner`, it is `501` as well.
 pub fn route<B>(request: &http::Request<B>) -> Result<Route, S3Error> {
     let query = request.uri().query();
     if request.headers().contains_key(COPY_SOURCE)
-        || query_names(query).any(|name| name != LIST_TYPE && SUBRESOURCES.contains(&name))
+        || query_names(query).any(|name| {
+            name != LIST_TYPE && name != VERSION_ID_PARAM && SUBRESOURCES.contains(&name)
+        })
     {
         return Err(S3Error::not_implemented());
     }
     let lists = query_names(query).any(|name| name == LIST_TYPE);
+    let versioned = query_names(query).any(|name| name == VERSION_ID_PARAM);
 
     let method = request.method();
     let path = request.uri().path().strip_prefix('/').unwrap_or_default();
     if path.is_empty() {
         return match *method {
-            Method::GET if !lists => Ok(Route::ListBuckets),
+            Method::GET if !lists && !versioned => Ok(Route::ListBuckets),
             _ => Err(S3Error::not_implemented()),
         };
     }
@@ -110,6 +119,7 @@ pub fn route<B>(request: &http::Request<B>) -> Result<Route, S3Error> {
 
     if raw_key.is_empty() {
         return match *method {
+            _ if versioned => Err(S3Error::not_implemented()),
             Method::GET => ListObjectsV2Request::parse(query)
                 .map(|listing| Route::ListObjectsV2(bucket, listing)),
             _ if lists => Err(S3Error::not_implemented()),
@@ -126,10 +136,18 @@ pub fn route<B>(request: &http::Request<B>) -> Result<Route, S3Error> {
     let key = ObjectKey::parse(decode_path_segment(raw_key)?)
         .map_err(|error| S3Error::from_domain(&error))?;
     match *method {
-        Method::PUT => Ok(Route::PutObject(bucket, key)),
-        Method::GET => Ok(Route::GetObject(bucket, key)),
-        Method::HEAD => Ok(Route::HeadObject(bucket, key)),
-        Method::DELETE => Ok(Route::DeleteObject(bucket, key)),
+        Method::PUT if !versioned => Ok(Route::PutObject(bucket, key)),
+        Method::GET => Ok(Route::GetObject(bucket, key, version_id_from_query(query)?)),
+        Method::HEAD => Ok(Route::HeadObject(
+            bucket,
+            key,
+            version_id_from_query(query)?,
+        )),
+        Method::DELETE => Ok(Route::DeleteObject(
+            bucket,
+            key,
+            version_id_from_query(query)?,
+        )),
         _ => Err(S3Error::not_implemented()),
     }
 }
@@ -180,12 +198,54 @@ mod tests {
     fn routes_object_operations_with_nested_keys() {
         assert_eq!(
             resolve(Method::GET, "/photos/a/b%20c.jpg").unwrap(),
-            Route::GetObject(bucket("photos"), key("a/b c.jpg"))
+            Route::GetObject(bucket("photos"), key("a/b c.jpg"), None)
         );
         assert_eq!(
             resolve(Method::HEAD, "/photos/x").unwrap(),
-            Route::HeadObject(bucket("photos"), key("x"))
+            Route::HeadObject(bucket("photos"), key("x"), None)
         );
+    }
+
+    #[test]
+    fn routes_named_versions_of_objects() {
+        let version = VersionId::generate();
+        let query = format!("?versionId={version}");
+
+        assert_eq!(
+            resolve(Method::GET, &format!("/photos/x{query}")).unwrap(),
+            Route::GetObject(bucket("photos"), key("x"), Some(version.clone()))
+        );
+        assert_eq!(
+            resolve(Method::HEAD, &format!("/photos/x{query}")).unwrap(),
+            Route::HeadObject(bucket("photos"), key("x"), Some(version.clone()))
+        );
+        assert_eq!(
+            resolve(Method::DELETE, &format!("/photos/x{query}")).unwrap(),
+            Route::DeleteObject(bucket("photos"), key("x"), Some(version.clone()))
+        );
+        assert_eq!(
+            resolve(Method::DELETE, "/photos/x").unwrap(),
+            Route::DeleteObject(bucket("photos"), key("x"), None)
+        );
+        assert_eq!(
+            resolve(Method::GET, "/photos/x?versionId=bad")
+                .unwrap_err()
+                .code(),
+            "InvalidArgument"
+        );
+        for (method, uri) in [
+            (Method::PUT, format!("/photos/x{query}")),
+            (Method::GET, format!("/photos{query}")),
+            (Method::DELETE, format!("/photos{query}")),
+            (Method::GET, format!("/{query}")),
+            (Method::GET, "/photos?versions".to_owned()),
+        ] {
+            assert_eq!(
+                resolve(method, &uri).unwrap_err().code(),
+                "NotImplemented",
+                "{uri}"
+            );
+        }
     }
 
     #[test]
@@ -254,7 +314,7 @@ mod tests {
     fn ignores_unrelated_query_parameters() {
         assert_eq!(
             resolve(Method::GET, "/photos/key?response-content-type=text/plain").unwrap(),
-            Route::GetObject(bucket("photos"), key("key"))
+            Route::GetObject(bucket("photos"), key("key"), None)
         );
     }
 }

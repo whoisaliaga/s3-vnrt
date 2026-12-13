@@ -60,6 +60,9 @@ impl S3Error {
                 "InvalidArgument",
                 format!("The specified key is not valid: {reason}."),
             ),
+            Error::InvalidVersionId(_) => {
+                Self::new(400, "InvalidArgument", "Invalid version id specified.")
+            }
             Error::InvalidRange => Self::new(
                 416,
                 "InvalidRange",
@@ -82,6 +85,16 @@ impl S3Error {
     /// The object key does not exist.
     pub fn no_such_key() -> Self {
         Self::new(404, "NoSuchKey", "The specified key does not exist.")
+    }
+
+    /// The named version of an object does not exist, or is a delete marker
+    /// and so has no bytes to read.
+    pub fn no_such_version() -> Self {
+        Self::new(
+            404,
+            "NoSuchVersion",
+            "The specified version does not exist.",
+        )
     }
 
     /// A request argument (header or parameter) is malformed.
@@ -198,6 +211,10 @@ mod tests {
             mapped(Error::InvalidObjectKey("x".into())),
             (400, "InvalidArgument")
         );
+        assert_eq!(
+            mapped(Error::InvalidVersionId("x".into())),
+            (400, "InvalidArgument")
+        );
         assert_eq!(mapped(Error::InvalidRange), (416, "InvalidRange"));
         assert_eq!(
             mapped(Error::EntityTooLarge {
@@ -250,6 +267,8 @@ mod tests {
         assert_eq!(S3Error::not_implemented().code(), "NotImplemented");
         assert_eq!(S3Error::invalid_digest("x").status(), 400);
         assert_eq!(S3Error::invalid_digest("x").code(), "InvalidDigest");
+        assert_eq!(S3Error::no_such_version().status(), 404);
+        assert_eq!(S3Error::no_such_version().code(), "NoSuchVersion");
     }
 
     #[test]

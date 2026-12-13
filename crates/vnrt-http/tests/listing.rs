@@ -13,7 +13,8 @@ use hyper_util::rt::TokioExecutor;
 use tokio::net::TcpListener;
 use vnrt_core::memory::{InMemoryBlobs, InMemoryMetadata};
 use vnrt_core::{
-    BucketInfo, BucketName, ListQuery, MetadataStore, ObjectKey, ObjectMeta, ObjectPage, Result,
+    BucketInfo, BucketName, DeleteOutcome, ListQuery, MetadataStore, NewObject, ObjectKey,
+    ObjectMeta, ObjectPage, Result, VersionId,
 };
 use vnrt_http::App;
 
@@ -560,18 +561,24 @@ impl MetadataStore for CountingMetadata {
     async fn list_buckets(&self) -> Result<Vec<BucketInfo>> {
         self.inner.list_buckets().await
     }
-    async fn put_object(&self, meta: &ObjectMeta) -> Result<()> {
+    async fn put_object(&self, meta: &NewObject) -> Result<VersionId> {
         self.inner.put_object(meta).await
     }
-    async fn get_object(&self, bucket: &BucketName, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
-        self.inner.get_object(bucket, key).await
+    async fn get_object(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version: Option<&VersionId>,
+    ) -> Result<Option<ObjectMeta>> {
+        self.inner.get_object(bucket, key, version).await
     }
     async fn delete_object(
         &self,
         bucket: &BucketName,
         key: &ObjectKey,
-    ) -> Result<Option<ObjectMeta>> {
-        self.inner.delete_object(bucket, key).await
+        version: Option<&VersionId>,
+    ) -> Result<DeleteOutcome> {
+        self.inner.delete_object(bucket, key, version).await
     }
     async fn list_objects(&self, query: ListQuery<'_>) -> Result<ObjectPage> {
         let page = self.inner.list_objects(query).await?;

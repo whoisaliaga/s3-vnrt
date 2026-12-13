@@ -153,7 +153,7 @@ mod tests {
     use std::time::SystemTime;
 
     use vnrt_core::memory::InMemoryMetadata;
-    use vnrt_core::{BlobId, EntityTag};
+    use vnrt_core::{BlobId, EntityTag, NewObject};
 
     use super::*;
 
@@ -165,7 +165,7 @@ mod tests {
         let meta = InMemoryMetadata::new();
         meta.create_bucket(&bucket()).await.unwrap();
         for key in keys {
-            meta.put_object(&ObjectMeta {
+            meta.put_object(&NewObject {
                 bucket: bucket(),
                 key: ObjectKey::parse(*key).unwrap(),
                 size: 1,
